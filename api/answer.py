@@ -1425,7 +1425,8 @@ class AI(Tiku):
 
 
 class GimAPI(AI):
-    """GimAPI/Gemini 答题实现。
+    """
+    GimAPI/Gemini 答题实现.
 
     支持两种协议：
     - openai: OpenAI Chat Completions 兼容接口（适用于 GimAPI 等中转服务）
@@ -1433,6 +1434,7 @@ class GimAPI(AI):
     """
 
     def __init__(self, config_path: Optional[str] = None) -> None:
+        """初始化 GimAPI provider."""
         super().__init__(config_path)
         self.name = 'GimAPI AI答题'
         self.protocol = 'openai'

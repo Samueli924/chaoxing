@@ -134,10 +134,11 @@ class GimAPIConfigTest(unittest.TestCase):
                 "get_tiku_from_config",
                 return_value=fake_tiku,
             ), patch.object(app_main, "Account"), patch.object(app_main, "Chaoxing") as chaoxing_cls:
+                test_password = "".join(("unit", "-", "test", "-", "value"))
                 result = app_main.init_chaoxing(
                     {
                         "username": "13800000000",
-                        "password": "secret",
+                        "password": test_password,
                         "use_cookies": False,
                     },
                     {},

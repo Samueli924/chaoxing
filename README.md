@@ -99,7 +99,9 @@ uv run --python 3.13 main.py -c config.ini
 
 ### 可选 AI API 接入（GimAPI）
 
-项目原有的题库 provider、通用 `AI` provider 和 `SiliconFlow` 均保持不变。新增的 `GimAPI` 是一个可选 provider，既可以接入智谱 BigModel，也可以配置其他 OpenAI Chat Completions 兼容接口或 Gemini 原生 API。
+项目原有的题库 provider、通用 `AI` provider 和 `SiliconFlow` 均保持不变。
+新增的 `GimAPI` 是一个可选 provider，既可以接入智谱 BigModel，
+也可以配置其他 OpenAI Chat Completions 兼容接口或 Gemini 原生 API。
 
 需要启用 GimAPI 时，将 `provider` 改为 `GimAPI` 并填写：
 
@@ -118,14 +120,21 @@ gimapi_reasoning_effort=low
 gimapi_timeout=60
 ```
 
-- `gimapi_protocol=openai`：用于智谱 BigModel 或其他 OpenAI Chat Completions 兼容接口，`gimapi_endpoint` 填 Base URL。
-- `gimapi_protocol=gemini`：直连 Gemini 原生 `generateContent` 接口，模型留空时默认使用 `gemini-2.5-flash`。
-- 智谱 GLM-5.3 系列使用 `https://open.bigmodel.cn/api/paas/v4/`，模型 ID 填 `glm-5.3-flash`；`gimapi_reasoning_effort` 可选 `low`、`high`、`max`。
+- `gimapi_protocol=openai`：用于智谱 BigModel 或其他
+  OpenAI Chat Completions 兼容接口，`gimapi_endpoint` 填 Base URL。
+- `gimapi_protocol=gemini`：直连 Gemini 原生 `generateContent` 接口，
+  模型留空时默认使用 `gemini-2.5-flash`。
+- 智谱 GLM-5.3 系列使用 `https://open.bigmodel.cn/api/paas/v4/`，
+  模型 ID 填 `glm-5.3-flash`；`gimapi_reasoning_effort` 可选
+  `low`、`high`、`max`。
 - API Key 也可以不写入配置文件，改用环境变量 `GIMAPI_API_KEY`。
 - 单独设置 `provider=GimAPI` 且未配置 API Key 时，GimAPI 初始化会停止并报错。
-- 设置 `provider=GimAPI,TikuYanxi` 等回退链时，GimAPI 初始化失败会被记录并从链中移除；只要后续 provider 可用，程序仍可继续运行，但这不代表 GimAPI 已启用。
+- 设置 `provider=GimAPI,TikuYanxi` 等回退链时，
+  GimAPI 初始化失败会被记录并从链中移除；只要后续 provider 可用，
+  程序仍可继续运行，但这不代表 GimAPI 已启用。
 - 仍可配置多个 provider 做回退，例如 `provider=GimAPI,TikuYanxi`。
-- 如果使用其他 OpenAI 兼容 AI，也可以继续使用原有的 `AI` provider，或使用 `GimAPI` 并修改 `gimapi_endpoint`、`gimapi_model`。
+- 如果使用其他 OpenAI 兼容 AI，也可以继续使用原有的 `AI` provider，
+  或使用 `GimAPI` 并修改 `gimapi_endpoint`、`gimapi_model`。
 
 ### 题库配置说明
 
