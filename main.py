@@ -225,14 +225,17 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     tiku = Tiku.get_tiku_from_config(tiku_config, config_path=config_path)  # 载入题库
     tiku.init_tiku()  # 初始化题库
 
-    # 获取查询延迟设置
+    # 获取与 Tiku 工厂实际使用一致的配置，覆盖未传 -c 时自动读取 config.ini 的情况
+    resolved_tiku_config = Tiku.resolve_config(tiku_config, config_path) or {}
 
     # 检查大模型连接（如果使用的是大模型题库）
     # 根据配置文件中的 provider 判断是否为大模型题库
-    provider = tiku_config.get('provider', '')
+    provider = resolved_tiku_config.get('provider', '')
     provider_list = [name.strip() for name in provider.split(',') if name.strip()]
     if any(name in ['AI', 'GimAPI', 'SiliconFlow'] for name in provider_list):
-        check_connection = tiku_config.get('check_llm_connection', 'true').lower() == 'true'
+        check_connection = str_to_bool(
+            resolved_tiku_config.get('check_llm_connection', 'true')
+        )
         if check_connection:
             logger.info(f'正在验证大模型配置 (provider={provider})...')
             if not tiku.check_llm_connection():
@@ -243,7 +246,7 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
                     raise RuntimeError('用户取消运行')
                 logger.info('用户选择继续运行...')
 
-    query_delay = tiku_config.get("delay", 0)
+    query_delay = resolved_tiku_config.get("delay", 0)
 
     # 章节检测答错后允许的最大重做次数（答错时反馈给AI并重新提交，直到全部正确）
     work_max_retries = common_config.get("work_max_retries", 3)

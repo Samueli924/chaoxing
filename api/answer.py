@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from pathlib import Path
 from re import sub
 from typing import Optional
@@ -30,6 +31,9 @@ __all__ = ["CacheDAO", "Tiku", "TikuFallback", "TikuYanxi", "TikuGo", "TikuLike"
 DEFAULT_GIMAPI_OPENAI_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/"
 DEFAULT_GIMAPI_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GIMAPI_MODEL = "glm-5.3-flash"
+DEFAULT_GIMAPI_GEMINI_MODEL = "gemini-2.5-flash"
+_WORK_FEEDBACK_UNSET = object()
+_WORK_FEEDBACK = ContextVar("work_feedback", default=_WORK_FEEDBACK_UNSET)
 
 
 class CacheDAO:
@@ -232,7 +236,15 @@ class Tiku(ABC):
                     getattr(self, 'providers', [])))
         )
 
-    def query(self, q_info: dict) -> Optional[str]:
+    def _resolve_work_feedback(self, work_feedback=_WORK_FEEDBACK_UNSET):
+        if work_feedback is not _WORK_FEEDBACK_UNSET:
+            return work_feedback
+        context_feedback = _WORK_FEEDBACK.get()
+        if context_feedback is not _WORK_FEEDBACK_UNSET:
+            return context_feedback
+        return getattr(self, 'work_feedback', None)
+
+    def query(self, q_info: dict, work_feedback=_WORK_FEEDBACK_UNSET) -> Optional[str]:
         if self.DISABLE:
             return None
 
@@ -244,16 +256,17 @@ class Tiku(ABC):
         if not self._is_manual_mode:
             logger.debug(f"处理后标题：{q_info['title']}")
 
-        # 先过缓存（若存在章节检测错误反馈，说明处于重做模式，跳过缓存让大模型参考反馈重新作答）
-        if not getattr(self, 'work_feedback', None):
+        feedback = self._resolve_work_feedback(work_feedback)
+        feedback_token = _WORK_FEEDBACK.set(feedback)
+        try:
             cache_dao = CacheDAO()
-            answer = cache_dao.get_cache(q_info['title'])
-            if answer:
-                logger.info(f"从缓存中获取答案：{q_info['title']} -> {answer}")
-                return answer.strip()
-            else:
-                answer = self._query(q_info)
-        else:
+            # 先过缓存（若存在章节检测错误反馈，说明处于重做模式，跳过缓存让大模型参考反馈重新作答）
+            if not feedback:
+                cached_answer = cache_dao.get_cache(q_info['title'])
+                if cached_answer:
+                    logger.info(f"从缓存中获取答案：{q_info['title']} -> {cached_answer}")
+                    return cached_answer.strip()
+
             answer = self._query(q_info)
             if answer:
                 answer = answer.strip()
@@ -261,14 +274,16 @@ class Tiku(ABC):
                 if check_answer(answer, q_info['type'], self):
                     cache_dao.add_cache(q_info['title'], answer)
                     return answer
-                else:
-                    logger.info(f"从{self.name}获取到的答案类型与题目类型不符，已舍弃")
-                    return None
+                logger.info(f"从{self.name}获取到的答案类型与题目类型不符，已舍弃")
+                return None
 
             logger.error(f"从{self.name}获取答案失败：{q_info['title']}")
-        return None
+            return None
+        finally:
+            _WORK_FEEDBACK.reset(feedback_token)
 
-    def query_all(self, q_list: list[dict], query_delay: float = 0.0) -> list[Optional[str]]:
+    def query_all(self, q_list: list[dict], query_delay: float = 0.0,
+                  work_feedback=_WORK_FEEDBACK_UNSET) -> list[Optional[str]]:
         if self.DISABLE:
             return [None] * len(q_list)
 
@@ -276,7 +291,8 @@ class Tiku(ABC):
         pending_indices = []
 
         cache_dao = CacheDAO()
-        skip_cache = bool(getattr(self, 'work_feedback', None))
+        feedback = self._resolve_work_feedback(work_feedback)
+        skip_cache = bool(feedback)
         for idx, q in enumerate(q_list):
             if not self._is_manual_mode:
                 logger.debug(f"原始标题：{q['title']}")
@@ -301,7 +317,11 @@ class Tiku(ABC):
             return results
 
         sub_q_list = [q_list[idx] for idx in pending_indices]
-        sub_results = self._query_all(sub_q_list, query_delay=query_delay)
+        feedback_token = _WORK_FEEDBACK.set(feedback)
+        try:
+            sub_results = self._query_all(sub_q_list, query_delay=query_delay)
+        finally:
+            _WORK_FEEDBACK.reset(feedback_token)
 
         if not isinstance(sub_results, list):
             logger.error(f"{self.name} _query_all 返回结果格式异常，期望列表")
@@ -362,22 +382,28 @@ class Tiku(ABC):
         return results
 
     @staticmethod
+    def resolve_config(config: Optional[dict] = None, config_path: Optional[str] = None):
+        """返回实际用于 provider 初始化的 [tiku] 配置."""
+        if config:
+            return config
+        path = config_path or Tiku.CONFIG_PATH
+        try:
+            config_parser = configparser.ConfigParser()
+            config_parser.read(path, encoding="utf8")
+            return config_parser['tiku']
+        except (KeyError, FileNotFoundError):
+            return None
+
+    @staticmethod
     def get_tiku_from_config(config: Optional[dict] = None, config_path: Optional[str] = None):
         """
         从配置文件加载题库, 这个配置可以是用户提供, 可以是默认配置文件
         """
-        conf = config
         path = config_path or Tiku.CONFIG_PATH
+        conf = Tiku.resolve_config(config, path)
         if not conf:
-            # 尝试从默认配置文件加载
-            try:
-                config_parser = configparser.ConfigParser()
-                config_parser.read(path, encoding="utf8")
-                conf = config_parser['tiku']
-            except (KeyError, FileNotFoundError):
-                logger.error("未找到题库配置, 已忽略题库功能")
-                dummy = DummyTiku(config_path=path)
-                return dummy
+            logger.error("未找到题库配置, 已忽略题库功能")
+            return DummyTiku(config_path=path)
 
         try:
             cls_name = conf['provider']
@@ -1189,7 +1215,9 @@ class AI(Tiku):
 
     def _build_work_feedback_text(self) -> str:
         """将 work_feedback 转为提示词文本."""
-        fb = self.work_feedback
+        fb = _WORK_FEEDBACK.get()
+        if fb is _WORK_FEEDBACK_UNSET:
+            fb = self.work_feedback
         if not fb:
             return ""
         if isinstance(fb, str):
@@ -1256,10 +1284,20 @@ class AI(Tiku):
         if isinstance(parsed, dict):
             answer = parsed.get("Answer", parsed.get("answer"))
             if isinstance(answer, list):
-                normalized = [str(item).strip() for item in answer if str(item).strip()]
+                normalized = [
+                    str(item).strip()
+                    for item in answer
+                    if item is not None and str(item).strip()
+                ]
                 return "\n".join(normalized) or None
             if answer is not None:
                 return str(answer).strip() or None
+            return None
+
+        if re.search(r'["\'](?:Answer|answer)["\']\s*:', cleaned):
+            # 明确的答案 JSON 已损坏时不能把残片当作纯文本答案缓存。
+            return None
+        if cleaned.lstrip().startswith(("{", "[")):
             return None
 
         # 兼容模型忽略 JSON 格式但直接给出答案的情况。
@@ -1416,13 +1454,18 @@ class GimAPI(AI):
         )
         self.key = (
             self._conf.get('gimapi_key', '').strip()
-            or self._conf.get('key', '').strip()
             or os.getenv('GIMAPI_API_KEY', '').strip()
+            or self._conf.get('key', '').strip()
+        )
+        default_model = (
+            DEFAULT_GIMAPI_MODEL
+            if self.protocol == 'openai'
+            else DEFAULT_GIMAPI_GEMINI_MODEL
         )
         self.model = (
             self._conf.get('gimapi_model', '').strip()
             or self._conf.get('model', '').strip()
-            or DEFAULT_GIMAPI_MODEL
+            or default_model
         )
         self.http_proxy = self._conf.get('http_proxy', '').strip()
         self.min_interval_seconds = float(self._conf.get('min_interval_seconds', 3) or 3)
@@ -1435,6 +1478,21 @@ class GimAPI(AI):
 
         if not self.key:
             raise ValueError("GimAPI 未配置 API Key，请填写 gimapi_key 或设置 GIMAPI_API_KEY")
+
+    def _make_openai_client(self):
+        if self.http_proxy:
+            httpx_client = httpx.Client(proxy=self.http_proxy)
+            return OpenAI(
+                http_client=httpx_client,
+                base_url=self.endpoint,
+                api_key=self.key,
+                timeout=self.timeout_seconds,
+            )
+        return OpenAI(
+            base_url=self.endpoint,
+            api_key=self.key,
+            timeout=self.timeout_seconds,
+        )
 
     def _completion_kwargs(self, **kwargs):
         kwargs = super()._completion_kwargs(**kwargs)
@@ -1487,6 +1545,7 @@ class GimAPI(AI):
             json=self._make_gemini_payload(system_content, user_content),
             proxies=proxies,
             timeout=self.timeout_seconds,
+            allow_redirects=False,
         )
 
     @staticmethod
