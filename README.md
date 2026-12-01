@@ -97,6 +97,35 @@ uv run --python 3.13 main.py -c config.ini
    - 首次运行时，会自动将 `config_template.ini` 复制到该位置作为模板
    - 可以将本地编辑好的配置文件挂载到容器中，按照上述示例命令操作
 
+### 可选 AI API 接入（GimAPI）
+
+项目原有的题库 provider、通用 `AI` provider 和 `SiliconFlow` 均保持不变。新增的 `GimAPI` 是一个可选 provider，既可以接入智谱 BigModel，也可以配置其他 OpenAI Chat Completions 兼容接口或 Gemini 原生 API。
+
+需要启用 GimAPI 时，将 `provider` 改为 `GimAPI` 并填写：
+
+```ini
+[tiku]
+provider=GimAPI
+check_llm_connection=true
+submit=true
+cover_rate=0.9
+delay=1.0
+gimapi_protocol=openai
+gimapi_endpoint=https://open.bigmodel.cn/api/paas/v4/
+gimapi_key=你的API_KEY
+gimapi_model=glm-5.3-flash
+gimapi_reasoning_effort=low
+gimapi_timeout=60
+```
+
+- `gimapi_protocol=openai`：用于智谱 BigModel 或其他 OpenAI Chat Completions 兼容接口，`gimapi_endpoint` 填 Base URL。
+- `gimapi_protocol=gemini`：直连 Gemini 原生 `generateContent` 接口，默认模型为 `gemini-2.5-flash`。
+- 智谱 GLM-5.3 系列使用 `https://open.bigmodel.cn/api/paas/v4/`，模型 ID 填 `glm-5.3-flash`；`gimapi_reasoning_effort` 可选 `low`、`high`、`max`。
+- API Key 也可以不写入配置文件，改用环境变量 `GIMAPI_API_KEY`。
+- 未配置 API Key 时程序会明确报错，避免静默退回随机答题。
+- 仍可配置多个 provider 做回退，例如 `provider=GimAPI,TikuYanxi`。
+- 如果使用其他 OpenAI 兼容 AI，也可以继续使用原有的 `AI` provider，或使用 `GimAPI` 并修改 `gimapi_endpoint`、`gimapi_model`。
+
 ### 题库配置说明
 
 在你的配置文件中找到`[tiku]`，按照注释填写想要使用的题库名（即`provider`，大小写要一致），并填写必要信息，如token，然后在启动时添加`-c [你的配置文件路径]`即可。

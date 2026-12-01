@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from re import sub
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 import requests
@@ -23,8 +24,12 @@ from api.logger import logger
 # 关闭警告
 disable_warnings(exceptions.InsecureRequestWarning)
 
-__all__ = ["CacheDAO", "Tiku", "TikuFallback", "TikuYanxi", "TikuGo", "TikuLike", "TikuAdapter", "AI", "SiliconFlow",
-           "TikuManual"]
+__all__ = ["CacheDAO", "Tiku", "TikuFallback", "TikuYanxi", "TikuGo", "TikuLike", "TikuAdapter", "AI", "GimAPI",
+           "SiliconFlow", "TikuManual"]
+
+DEFAULT_GIMAPI_OPENAI_ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/"
+DEFAULT_GIMAPI_GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GIMAPI_MODEL = "glm-5.3-flash"
 
 
 class CacheDAO:
@@ -1217,104 +1222,120 @@ class AI(Tiku):
                 logger.debug(f"API请求间隔过短, 等待 {sleep_time} 秒")
                 time.sleep(sleep_time)
 
+    def _make_openai_client(self):
+        if self.http_proxy:
+            httpx_client = httpx.Client(proxy=self.http_proxy)
+            return OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
+        return OpenAI(base_url=self.endpoint, api_key=self.key)
+
+    @staticmethod
+    def _remove_md_json_wrapper(md_str: str) -> str:
+        """移除大模型常见的 Markdown JSON 代码块包装."""
+        pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
+        match = re.search(pattern, md_str or "", re.DOTALL)
+        return match.group(1).strip() if match else (md_str or "").strip()
+
+    @classmethod
+    def _parse_model_answer(cls, content: str) -> Optional[str]:
+        """将模型返回的 JSON 或纯文本规整为项目使用的答案字符串."""
+        cleaned = cls._remove_md_json_wrapper(content)
+        if not cleaned:
+            return None
+
+        parsed = None
+        try:
+            parsed = json.loads(cleaned)
+        except (json.JSONDecodeError, TypeError):
+            match = re.search(r'\{.*\}', cleaned, re.DOTALL)
+            if match:
+                try:
+                    parsed = json.loads(match.group(0))
+                except json.JSONDecodeError:
+                    parsed = None
+
+        if isinstance(parsed, dict):
+            answer = parsed.get("Answer", parsed.get("answer"))
+            if isinstance(answer, list):
+                normalized = [str(item).strip() for item in answer if str(item).strip()]
+                return "\n".join(normalized) or None
+            if answer is not None:
+                return str(answer).strip() or None
+            return None
+
+        # 兼容模型忽略 JSON 格式但直接给出答案的情况。
+        return cleaned.strip() or None
+
+    @staticmethod
+    def _build_question_prompt(q_info: dict) -> tuple[str, str]:
+        """根据题型构造统一的大模型系统提示词和用户输入."""
+        q_type = q_info.get("type")
+        raw_options = q_info.get("options", "")
+        if isinstance(raw_options, list):
+            options_list = [str(option).strip() for option in raw_options if str(option).strip()]
+        else:
+            options_list = [option.strip() for option in str(raw_options or "").splitlines() if option.strip()]
+        cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
+        options = "\n".join(cleaned_options)
+
+        type_prompts = {
+            "single": (
+                "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，"
+                "以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。"
+            ),
+            "multiple": (
+                "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，"
+                "以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\"答案2\"]}。"
+            ),
+            "completion": (
+                "本题为填空题，你必须根据语境和相关知识填入合适的内容，"
+                "以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。"
+            ),
+            "judgement": (
+                "本题为判断题，你只能回答正确或者错误，"
+                "以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。"
+            ),
+        }
+        system_content = type_prompts.get(
+            q_type,
+            "本题为简答题，你必须根据语境和相关知识给出合适的内容，"
+            "以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。",
+        )
+        system_content += (
+            "除此之外不要输出任何多余的内容，也不要使用MD语法。"
+            "如果你使用了互联网搜索，也请不要返回搜索结果和参考资料。"
+        )
+
+        user_content = f"题目：{q_info.get('title', '')}"
+        if q_type in {"single", "multiple"}:
+            user_content += f"\n选项：{options}"
+        return system_content, user_content
+
+    def _make_messages(self, system_content: str, user_content: str) -> list:
+        """构造带章节检测错误反馈上下文的消息列表."""
+        feedback_text = self._build_work_feedback_text()
+        messages = [{"role": "system", "content": system_content}]
+        if feedback_text:
+            messages.append({"role": "system", "content": feedback_text})
+        messages.append({"role": "user", "content": user_content})
+        return messages
+
     def _query(self, q_info: dict):
         with self._lock:
             return self._query_locked(q_info)
 
     def _query_locked(self, q_info: dict):
-        def remove_md_json_wrapper(md_str):
-            # 使用正则表达式匹配Markdown代码块并提取内容
-            pattern = r'^\s*```(?:json)?\s*(.*?)\s*```\s*$'
-            match = re.search(pattern, md_str, re.DOTALL)
-            return match.group(1).strip() if match else md_str.strip()
-
-        if self.http_proxy:
-            proxy = self.http_proxy
-            httpx_client = httpx.Client(proxy=proxy)
-            client = OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
-        else:
-            client = OpenAI(base_url=self.endpoint, api_key=self.key)
-        # 去除选项字母，防止大模型直接输出字母而非内容
-        options_list = q_info['options'].split('\n')
-        cleaned_options = [re.sub(r"^[A-Z]\s*", "", option) for option in options_list]
-        options = "\n".join(cleaned_options)
-
-        # 上一轮章节检测的错误反馈（若有）
-        feedback_text = self._build_work_feedback_text()
-
-        def _make_messages(system_content: str, user_content: str) -> list:
-            """构造带反馈上下文的消息列表."""
-            messages = [
-                {
-                    "role": "system",
-                    "content": system_content
-                },
-            ]
-            if feedback_text:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": feedback_text
-                    }
-                )
-            messages.append(
-                {
-                    "role": "user",
-                    "content": user_content
-                }
-            )
-            return messages
-
-        # 判断题目类型
         self._wait_for_interval()
         self.last_request_time = time.time()
-        if q_info['type'] == "single":
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为单选题，你只能选择一个选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}\n选项：{options}"
-                )
-            ))
-        elif q_info['type'] == 'multiple':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为多选题，你必须选择两个或以上选项，请根据题目和选项回答问题，以json格式输出正确的选项内容，示例回答：{\"Answer\": [\"答案1\",\n\"答案2\",\n\"答案3\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}\n选项：{options}"
-                )
-            ))
-        elif q_info['type'] == 'completion':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为填空题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-        elif q_info['type'] == 'judgement':
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为判断题，你只能回答正确或者错误，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"正确\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-        else:
-            completion = client.chat.completions.create(**self._completion_kwargs(
-                model=self.model,
-                messages=_make_messages(
-                    "本题为简答题，你必须根据语境和相关知识填入合适的内容，请根据题目回答问题，以json格式输出正确的答案，示例回答：{\"Answer\": [\"这是我的答案\"]}。除此之外不要输出任何多余的内容，也不要使用MD语法。如果你使用了互联网搜索，也请不要返回搜索的结果和参考资料",
-                    f"题目：{q_info['title']}"
-                )
-            ))
-
         try:
-            response = json.loads(remove_md_json_wrapper(completion.choices[0].message.content))
-            sep = "\n"
-            return sep.join(response['Answer']).strip()
-        except:
-            logger.error("无法解析大模型输出内容")
+            system_content, user_content = self._build_question_prompt(q_info)
+            client = self._make_openai_client()
+            completion = client.chat.completions.create(**self._completion_kwargs(
+                model=self.model,
+                messages=self._make_messages(system_content, user_content),
+            ))
+            return self._parse_model_answer(completion.choices[0].message.content)
+        except Exception as e:
+            logger.error(f"大模型请求或输出解析失败: {e}")
             return None
 
     def _init_tiku(self):
@@ -1332,12 +1353,7 @@ class AI(Tiku):
         with self._lock:
             logger.info(f'正在检查 {self.name} 连接...')
             try:
-                # 初始化客户端
-                if self.http_proxy:
-                    httpx_client = httpx.Client(proxy=self.http_proxy)
-                    client = OpenAI(http_client=httpx_client, base_url=self.endpoint, api_key=self.key)
-                else:
-                    client = OpenAI(base_url=self.endpoint, api_key=self.key)
+                client = self._make_openai_client()
 
                 # 限流等待
                 self._wait_for_interval()
@@ -1368,6 +1384,161 @@ class AI(Tiku):
             except Exception as e:
                 logger.error(f'{self.name} 连接检查失败：{e}')
                 return False
+
+
+class GimAPI(AI):
+    """GimAPI/Gemini 答题实现。
+
+    支持两种协议：
+    - openai: OpenAI Chat Completions 兼容接口（适用于 GimAPI 等中转服务）
+    - gemini: Google Gemini generateContent 原生接口
+    """
+
+    def __init__(self, config_path: Optional[str] = None) -> None:
+        super().__init__(config_path)
+        self.name = 'GimAPI AI答题'
+        self.protocol = 'openai'
+
+    def _init_tiku(self):
+        self.protocol = (self._conf.get('gimapi_protocol', 'openai') or 'openai').strip().lower()
+        if self.protocol not in {'openai', 'gemini'}:
+            raise ValueError("gimapi_protocol 仅支持 openai 或 gemini")
+
+        default_endpoint = (
+            DEFAULT_GIMAPI_OPENAI_ENDPOINT
+            if self.protocol == 'openai'
+            else DEFAULT_GIMAPI_GEMINI_ENDPOINT
+        )
+        self.endpoint = (
+            self._conf.get('gimapi_endpoint', '').strip()
+            or self._conf.get('endpoint', '').strip()
+            or default_endpoint
+        )
+        self.key = (
+            self._conf.get('gimapi_key', '').strip()
+            or self._conf.get('key', '').strip()
+            or os.getenv('GIMAPI_API_KEY', '').strip()
+        )
+        self.model = (
+            self._conf.get('gimapi_model', '').strip()
+            or self._conf.get('model', '').strip()
+            or DEFAULT_GIMAPI_MODEL
+        )
+        self.http_proxy = self._conf.get('http_proxy', '').strip()
+        self.min_interval_seconds = float(self._conf.get('min_interval_seconds', 3) or 3)
+        self.timeout_seconds = float(self._conf.get('gimapi_timeout', 60) or 60)
+        self.reasoning_effort = (
+            self._conf.get('gimapi_reasoning_effort', 'low') or 'low'
+        ).strip().lower()
+        if self.reasoning_effort not in {'low', 'high', 'max'}:
+            raise ValueError("gimapi_reasoning_effort 仅支持 low、high 或 max")
+
+        if not self.key:
+            raise ValueError("GimAPI 未配置 API Key，请填写 gimapi_key 或设置 GIMAPI_API_KEY")
+
+    def _completion_kwargs(self, **kwargs):
+        kwargs = super()._completion_kwargs(**kwargs)
+        if self.protocol == 'openai' and self.model.lower().startswith('glm-5.3'):
+            extra_body = dict(kwargs.get('extra_body') or {})
+            extra_body['thinking'] = {
+                'type': 'enabled',
+                'clear_thinking': False,
+            }
+            extra_body['reasoning_effort'] = self.reasoning_effort
+            kwargs['extra_body'] = extra_body
+        return kwargs
+
+    def _gemini_endpoint(self) -> str:
+        if ':generateContent' in self.endpoint:
+            return self.endpoint
+        return f"{self.endpoint.rstrip('/')}/models/{quote(self.model, safe='')}:generateContent"
+
+    def _make_gemini_payload(self, system_content: str, user_content: str) -> dict:
+        feedback_text = self._build_work_feedback_text()
+        if feedback_text:
+            system_content = f"{system_content}\n\n{feedback_text}"
+        return {
+            "systemInstruction": {
+                "parts": [{"text": system_content}],
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": user_content}],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.2,
+                "responseMimeType": "application/json",
+            },
+        }
+
+    def _post_gemini(self, system_content: str, user_content: str):
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.key,
+        }
+        proxies = None
+        if self.http_proxy:
+            proxies = {"http": self.http_proxy, "https": self.http_proxy}
+        return requests.post(
+            self._gemini_endpoint(),
+            headers=headers,
+            json=self._make_gemini_payload(system_content, user_content),
+            proxies=proxies,
+            timeout=self.timeout_seconds,
+        )
+
+    @staticmethod
+    def _extract_gemini_text(response_data: dict) -> Optional[str]:
+        candidates = response_data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "\n".join(str(part.get("text", "")).strip() for part in parts if part.get("text"))
+        return text.strip() or None
+
+    def _query_locked(self, q_info: dict):
+        if self.protocol == 'openai':
+            return super()._query_locked(q_info)
+
+        self._wait_for_interval()
+        self.last_request_time = time.time()
+        try:
+            system_content, user_content = self._build_question_prompt(q_info)
+            response = self._post_gemini(system_content, user_content)
+            self.last_request_time = time.time()
+            if response.status_code != 200:
+                logger.error(f"{self.name} 请求失败：{response.status_code} {response.text[:500]}")
+                return None
+            content = self._extract_gemini_text(response.json())
+            return self._parse_model_answer(content)
+        except Exception as e:
+            logger.error(f"{self.name} 请求或输出解析失败: {e}")
+            return None
+
+    def check_llm_connection(self) -> bool:
+        if self.protocol == 'openai':
+            return super().check_llm_connection()
+
+        with self._lock:
+            logger.info(f'正在检查 {self.name} 连接...')
+            try:
+                self._wait_for_interval()
+                response = self._post_gemini(
+                    "你是连通性检查助手。",
+                    "请只输出 JSON：{\"Answer\": [\"2\"]}",
+                )
+                self.last_request_time = time.time()
+                if response.status_code == 200 and self._extract_gemini_text(response.json()):
+                    logger.info(f'{self.name} 连接检查成功')
+                    return True
+                logger.error(f'{self.name} 连接检查失败：{response.status_code} {response.text[:500]}')
+                return False
+            except Exception as e:
+                logger.error(f'{self.name} 连接检查失败：{e}')
+                return False
+
 
 class SiliconFlow(Tiku):
 
@@ -1933,6 +2104,7 @@ PROVIDER_REGISTRY = {
     'TikuLike': TikuLike,
     'TikuAdapter': TikuAdapter,
     'AI': AI,
+    'GimAPI': GimAPI,
     'SiliconFlow': SiliconFlow,
     'TikuManual': TikuManual,
 }

@@ -231,7 +231,7 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     # 根据配置文件中的 provider 判断是否为大模型题库
     provider = tiku_config.get('provider', '')
     provider_list = [name.strip() for name in provider.split(',') if name.strip()]
-    if any(name in ['AI', 'SiliconFlow'] for name in provider_list):
+    if any(name in ['AI', 'GimAPI', 'SiliconFlow'] for name in provider_list):
         check_connection = tiku_config.get('check_llm_connection', 'true').lower() == 'true'
         if check_connection:
             logger.info(f'正在验证大模型配置 (provider={provider})...')
@@ -629,6 +629,8 @@ def main():
         except Exception:
             pass  # 如果通知发送失败，忽略异常
         raise e
+
+
 
 
 if __name__ == "__main__":
