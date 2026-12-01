@@ -1080,18 +1080,14 @@ class Chaoxing:
 
             _ORIGIN_HTML_CONTENT = final_resp.text  # 用于配合输出网页源码, 帮助修复#391错误
 
-            # 2. 设置上一轮错误反馈（供AI重新作答时参考）
-            if feedback_history and hasattr(self.tiku, 'set_work_feedback'):
-                try:
-                    self.tiku.set_work_feedback(feedback_history)
-                    logger.debug("已将上一轮错误反馈设置到题库")
-                except Exception as e:
-                    logger.warning(f"设置题库错误反馈失败: {e}")
-
-            # 3. 搜题
+            # 2. 搜题；错误反馈按本次章节重做调用隔离，避免并发章节串用
             total_questions = len(questions["questions"])
             found_answers = 0
-            answers = self.tiku.query_all(questions["questions"], query_delay=query_delay)
+            answers = self.tiku.query_all(
+                questions["questions"],
+                query_delay=query_delay,
+                work_feedback=feedback_history,
+            )
 
             if not isinstance(answers, list):
                 logger.error("题库 query_all 返回的数据格式异常，期望列表。将采用随机答案答题")
