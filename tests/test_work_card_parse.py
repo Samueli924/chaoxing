@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api.decode import _process_attachment_cards, _process_work_task  # noqa: E402
+from api.decode import _process_attachment_cards, _process_work_task, decode_course_point  # noqa: E402
 
 
 # 真实抓取到的"练习1"作业卡片结构：没有 job 字段，作业ID藏在 property._jobid
@@ -31,6 +31,24 @@ REAL_WORK_CARD_WITHOUT_JOB = {
 
 
 class WorkCardParseTest(unittest.TestCase):
+    def test_chapter_completion_requires_badge_and_no_pending_count(self):
+        for status_class, job_count, expected in (
+            ("catalog_state icon_yiwanc", "", True),
+            ("catalog_state icon_yiwanc", '<input class="knowledgeJobCount" value="0">', True),
+            ("catalog_state icon_yiwanc", '<input class="knowledgeJobCount" value="1">', False),
+            ("catalog_state", "", False),
+        ):
+            with self.subTest(status_class=status_class, job_count=job_count):
+                html = f'''
+                    <div class="chapter_unit"><ul><li><div id="cur1">
+                        <a class="clicktitle">章节</a>
+                        <div class="{status_class}"><span class="bntHoverTips">已完成<i></i></span></div>
+                        {job_count}
+                    </div></li></ul></div>
+                '''
+                point, = decode_course_point(html)["points"]
+                self.assertEqual(point["completion_confirmed"], expected)
+
     def test_work_card_without_job_field_kept(self):
         """job=None 的 workid 卡片必须被解析成作业任务，不能被丢弃."""
         jobs = _process_attachment_cards([dict(REAL_WORK_CARD_WITHOUT_JOB)])
