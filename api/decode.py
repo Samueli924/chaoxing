@@ -129,24 +129,23 @@ def _extract_points_from_chapter(chapter_unit) -> List[Dict[str, Any]]:
         point_id = re.findall(r"^cur(\d{1,20})$", point.attrs["id"])[0]
         point_title = point.select_one("a.clicktitle").text.replace("\n", "").strip()
 
-        # 提取任务数量
-        job_count = 1  # 默认为1
-        need_unlock = False
-        if point.select_one("input.knowledgeJobCount"):
-            job_count = point.select_one("input.knowledgeJobCount").attrs["value"]
-        elif point.select_one("span.bntHoverTips") and "解锁" in point.select_one("span.bntHoverTips").text:
-            need_unlock = True
-
-        # 判断是否已完成
-        is_finished = False
-        if point.select_one("span.bntHoverTips") and "已完成" in point.select_one("span.bntHoverTips").text:
-            is_finished = True
+        job_count_input = point.select_one("input.knowledgeJobCount")
+        job_count = job_count_input.get("value", "") if job_count_input else 1
+        status_tip = point.select_one("span.bntHoverTips")
+        status_text = status_tip.get_text(strip=True) if status_tip else ""
+        need_unlock = "解锁" in status_text
+        completion_confirmed = (
+            status_text == "已完成"
+            and point.select_one(".catalog_state.icon_yiwanc") is not None
+            and (job_count_input is None or job_count == "0")
+        )
 
         point_detail = {
             "id": point_id,
             "title": point_title,
             "jobCount": job_count,
-            "has_finished": is_finished,
+            "has_finished": "已完成" in status_text,
+            "completion_confirmed": completion_confirmed,
             "need_unlock": need_unlock
         }
         point_list.append(point_detail)

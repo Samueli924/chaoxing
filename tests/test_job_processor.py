@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -145,6 +146,68 @@ class JobProcessorTestCase(unittest.TestCase):
         self._run_with_timeout(processor)
         # 如果该章节被错误跳过，task.tries 会是 0；现在应被处理走 ERROR 重试
         self.assertGreaterEqual(task.tries, 1)
+
+    def test_locked_chapter_waits_for_its_course_without_blocking_other_courses(self):
+        course = {"courseId": "1", "clazzId": "1", "cpi": "1", "title": "同名课程"}
+        other_course = {**course, "clazzId": "2"}
+        prerequisite = {"id": "a", "title": "前置章节"}
+        locked = {"id": "b", "title": "待解锁章节", "need_unlock": True}
+        other = {"id": "c", "title": "另一班级的章节"}
+        tasks = [main.ChapterTask(0, prerequisite, course), main.ChapterTask(1, locked, course),
+                 main.ChapterTask(0, other, other_course)]
+        prerequisite_finished = threading.Event()
+        other_started = threading.Event()
+        client = Mock()
+
+        def process(client, course, point, speed):
+            if point is prerequisite:
+                if not other_started.wait(2):
+                    return main.ChapterResult.ERROR
+                prerequisite_finished.set()
+            elif point is other:
+                other_started.set()
+            elif not prerequisite_finished.is_set() or point.get("need_unlock"):
+                return main.ChapterResult.ERROR
+            return main.ChapterResult.SUCCESS
+
+        def refresh(*args):
+            return {"points": [{**locked, "need_unlock": not prerequisite_finished.is_set()}]}
+
+        client.get_course_point.side_effect = refresh
+        processor = main.JobProcessor(client, tasks, {"speed": 1.0, "jobs": 2})
+        with patch.object(main, "process_chapter", side_effect=process):
+            self._run_with_timeout(processor)
+        client.get_course_point.assert_called_once_with("1", "1", "1")
+        self.assertTrue(all(task.result == main.ChapterResult.SUCCESS for task in tasks))
+        self.assertFalse(processor.blocked_tasks)
+
+    def test_chapter_that_remains_locked_is_reported_without_processing(self):
+        course = {"courseId": "1", "clazzId": "1", "cpi": "1", "title": "课程"}
+        open_point = {"id": "a", "title": "已开放章节"}
+        locked = {"id": "b", "title": "待解锁章节", "need_unlock": True}
+        tasks = [main.ChapterTask(0, open_point, course), main.ChapterTask(1, locked, course)]
+        client = Mock()
+        client.get_course_point.return_value = {"points": [locked]}
+        processor = main.JobProcessor(client, tasks, {"speed": 1.0, "jobs": 2})
+        with patch.object(main, "process_chapter", return_value=main.ChapterResult.SUCCESS) as process:
+            self._run_with_timeout(processor)
+        process.assert_called_once_with(client, course, open_point, 1.0)
+        self.assertEqual(processor.blocked_tasks, [tasks[1]])
+        self.assertEqual(tasks[1].tries, 0)
+
+    def test_only_confirmed_complete_chapter_skips_processing(self):
+        course = {"courseId": "1", "clazzId": "1", "title": "课程"}
+        completed = {"title": "已完成章节", "completion_confirmed": True}
+        uncertain = {"title": "需检查章节", "has_finished": True}
+        tasks = [main.ChapterTask(0, completed, course), main.ChapterTask(1, uncertain, course)]
+        client = Mock()
+        processor = main.JobProcessor(client, tasks, {"speed": 1.0, "jobs": 1})
+        with patch.object(main, "process_chapter", return_value=main.ChapterResult.SUCCESS) as process:
+            self._run_with_timeout(processor)
+        process.assert_called_once_with(client, course, uncertain, 1.0)
+        client.get_course_point.assert_not_called()
+        self.assertEqual(tasks[0].result, main.ChapterResult.SUCCESS)
+        self.assertEqual(tasks[0].tries, 0)
 
 
 if __name__ == "__main__":

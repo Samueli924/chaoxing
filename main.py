@@ -358,19 +358,67 @@ class JobProcessor:
         self.chaoxing = chaoxing
         self.speed = config["speed"]
         self.max_tries = 5
-        self.tasks = tasks
         self.failed_tasks: list[ChapterTask] = []
+        self.blocked_tasks: list[ChapterTask] = []
+        self.skipped_tasks: list[ChapterTask] = []
+        self.course_queues: dict[tuple, list[ChapterTask]] = {}
+        for task in sorted(tasks):
+            self.course_queues.setdefault(self.course_key(task), []).append(task)
         self.task_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.retry_queue: PriorityQueue[ChapterTask] = PriorityQueue()
-        self.wait_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.threads: list[threading.Thread] = []
-        self.worker_num = config["jobs"]
+        self.worker_num = max(1, config["jobs"])
         self.config = config
         self.retry_interval = config.get("retry_interval", 1.0)
 
+    @staticmethod
+    def course_key(task: ChapterTask) -> tuple:
+        course = task.course
+        return course.get("courseId", id(course)), course.get("clazzId")
+
+    def schedule_next(self, pending: list[ChapterTask], refresh: bool = False):
+        if not pending:
+            return
+
+        if refresh and any(task.point.get("need_unlock") for task in pending):
+            course = pending[0].course
+            try:
+                points = self.chaoxing.get_course_point(course["courseId"], course["clazzId"], course["cpi"])["points"]
+                points_by_id = {point["id"]: point for point in points}
+                for task in pending:
+                    latest_point = points_by_id.get(task.point.get("id"))
+                    if latest_point is not None:
+                        task.point = latest_point
+            except Exception as exc:
+                logger.warning("刷新章节锁定状态失败: {} - {}", course["title"], exc)
+
+        remaining = []
+        for task in pending:
+            if task.point.get("completion_confirmed") and not task.point.get("need_unlock"):
+                task.result = ChapterResult.SUCCESS
+                logger.debug("章节已完成，直接跳过: {} - {}", task.course["title"], task.point["title"])
+            else:
+                remaining.append(task)
+        pending[:] = remaining
+        if not pending:
+            return
+
+        for index, task in enumerate(pending):
+            if not task.point.get("need_unlock"):
+                self.task_queue.put(pending.pop(index))
+                return
+
+        self.blocked_tasks.extend(pending)
+        logger.warning("课程 {} 有 {} 个章节仍待解锁，本次保留为未完成", pending[0].course["title"], len(pending))
+        pending.clear()
+
+    def finish_task(self, task: ChapterTask):
+        self.schedule_next(self.course_queues[self.course_key(task)], refresh=True)
+        self.task_queue.task_done()
+
     def run(self):
-        for task in self.tasks:
-            self.task_queue.put(task)
+        for pending in self.course_queues.values():
+            self.schedule_next(pending)
 
         for i in range(self.worker_num):
             thread = threading.Thread(target=self.worker_thread, daemon=True)
@@ -383,6 +431,7 @@ class JobProcessor:
         time.sleep(0.5)
         if hasattr(self.task_queue, "shutdown"):
             self.task_queue.shutdown()
+            self.retry_queue.shutdown()
 
     @log_error
     def worker_thread(self):
@@ -393,18 +442,22 @@ class JobProcessor:
                 logger.info("Queue shut down")
                 return
 
-            task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            try:
+                task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            except Exception:
+                logger.exception("章节处理失败: {} - {}", task.course["title"], task.point["title"])
+                task.result = ChapterResult.ERROR
 
             match task.result:
                 case ChapterResult.SUCCESS:
                     logger.debug("Task success: {} - {}", task.course["title"], task.point["title"])
-                    self.task_queue.task_done()
-                    logger.debug(f"unfinished task: {self.task_queue.unfinished_tasks}")
+                    self.finish_task(task)
 
                 case ChapterResult.NOT_OPEN:
                     if self.config["notopen_action"] == "continue":
                         logger.warning("章节未开启: {} - {}, 正在跳过", task.course["title"], task.point["title"])
-                        self.task_queue.task_done()
+                        self.skipped_tasks.append(task)
+                        self.finish_task(task)
                         continue
 
                     task.tries += 1
@@ -413,10 +466,10 @@ class JobProcessor:
                             "章节未开启: {} - {} 可能由于上一章节的章节检测未完成, 也可能由于该章节因为时效已关闭，"
                             "请手动检查完成并提交再重试。或者在配置中配置(自动跳过关闭章节/开启题库并启用提交)"
                             , task.course["title"], task.point["title"])
-                        self.task_queue.task_done()
+                        self.failed_tasks.append(task)
+                        self.finish_task(task)
                         continue
 
-                    # self.wait_queue.put(task)
                     self.retry_queue.put(task)
 
                 case ChapterResult.ERROR:
@@ -427,14 +480,14 @@ class JobProcessor:
                     if task.tries >= self.max_tries:
                         logger.error("任务重试次数达到上限: {} - {}", task.course["title"], task.point["title"])
                         self.failed_tasks.append(task)
-                        self.task_queue.task_done()
+                        self.finish_task(task)
                         continue
                     self.retry_queue.put(task)
 
                 case _:
                     logger.error("任务 {} 的状态无效 {}", task.result, task.point["title"])
                     self.failed_tasks.append(task)
-                    self.task_queue.task_done()
+                    self.finish_task(task)
 
     @log_error
     def retry_thread(self):
@@ -656,14 +709,20 @@ def main():
                 task = ChapterTask(point=point, index=i, course=course)
                 tasks.append(task)
 
-        # 全局并发执行所有课程的任务点
+        # 课程之间并发，同一课程按章节推进
         p = JobProcessor(chaoxing, tasks, common_config)
         p.run()
 
         tqdm.format_sizeof = _old_format_sizeof
 
-        logger.info("所有课程学习任务已完成")
-        notification.send("chaoxing : 所有课程学习任务已完成")
+        if p.blocked_tasks or p.failed_tasks or p.skipped_tasks:
+            summary = (f"课程任务处理结束，仍有 {len(p.blocked_tasks)} 个章节待解锁、"
+                       f"{len(p.failed_tasks)} 个章节失败、{len(p.skipped_tasks)} 个章节已跳过")
+            logger.warning(summary)
+        else:
+            summary = "所有课程学习任务已完成"
+            logger.info(summary)
+        notification.send(f"chaoxing : {summary}")
 
         # 刷课完成后，如果开启了增加章节学习次数，则执行
         if add_learning_count:
