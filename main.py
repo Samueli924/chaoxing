@@ -364,6 +364,10 @@ class JobProcessor:
         self.course_queues: dict[tuple, list[ChapterTask]] = {}
         for task in sorted(tasks):
             self.course_queues.setdefault(self.course_key(task), []).append(task)
+        self.serial_courses = {
+            key for key, pending in self.course_queues.items()
+            if any(task.point.get("need_unlock") for task in pending)
+        }
         self.task_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.retry_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.threads: list[threading.Thread] = []
@@ -376,7 +380,7 @@ class JobProcessor:
         course = task.course
         return course.get("courseId", id(course)), course.get("clazzId")
 
-    def schedule_next(self, pending: list[ChapterTask], refresh: bool = False):
+    def schedule_ready(self, pending: list[ChapterTask], *, serial: bool, refresh: bool = False):
         if not pending:
             return
 
@@ -403,6 +407,12 @@ class JobProcessor:
         if not pending:
             return
 
+        if not serial:
+            for task in pending:
+                self.task_queue.put(task)
+            pending.clear()
+            return
+
         for index, task in enumerate(pending):
             if not task.point.get("need_unlock"):
                 self.task_queue.put(pending.pop(index))
@@ -413,12 +423,14 @@ class JobProcessor:
         pending.clear()
 
     def finish_task(self, task: ChapterTask):
-        self.schedule_next(self.course_queues[self.course_key(task)], refresh=True)
+        key = self.course_key(task)
+        if key in self.serial_courses:
+            self.schedule_ready(self.course_queues[key], serial=True, refresh=True)
         self.task_queue.task_done()
 
     def run(self):
-        for pending in self.course_queues.values():
-            self.schedule_next(pending)
+        for key, pending in self.course_queues.items():
+            self.schedule_ready(pending, serial=key in self.serial_courses)
 
         for i in range(self.worker_num):
             thread = threading.Thread(target=self.worker_thread, daemon=True)
@@ -709,7 +721,7 @@ def main():
                 task = ChapterTask(point=point, index=i, course=course)
                 tasks.append(task)
 
-        # 课程之间并发，同一课程按章节推进
+        # 有待解锁章节的课程串行推进，其他章节共享并发额度
         p = JobProcessor(chaoxing, tasks, common_config)
         p.run()
 
