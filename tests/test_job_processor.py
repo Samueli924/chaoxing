@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -72,6 +73,81 @@ class JobProcessorTestCase(unittest.TestCase):
     def _error_job_info(self):
         # 未知任务类型会走 ERROR 分支，不依赖网络。
         return {"jobs": [{"type": "unknown"}], "job_info": {}}
+
+    def test_face_challenge_runs_verification_without_retry(self):
+        processor, task = self._make_processor(self._error_job_info())
+        chaoxing = Mock()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        processor.chaoxing = chaoxing
+        with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
+            "main.wait_for_face_verification", return_value=True
+        ) as wait_for_verification, unittest.mock.patch("api.base.SessionManager.get_session", return_value=object()):
+            self._run_with_timeout(processor)
+        chaoxing.get_face_qr.assert_called_once_with(task.course, task.point)
+        wait_for_verification.assert_called_once()
+        self.assertEqual(task.tries, 0)
+        self.assertTrue(processor.retry_queue.empty())
+        self.assertNotIn(task, processor.failed_tasks)
+        self.assertTrue(processor.face_verification_complete.is_set())
+
+    def test_verification_error_does_not_leave_queue_unfinished(self):
+        processor, task = self._make_processor(self._error_job_info(), max_tries=1)
+        chaoxing = Mock()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        processor.chaoxing = chaoxing
+        with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
+            "main.wait_for_face_verification", side_effect=RuntimeError("poll failed")
+        ), unittest.mock.patch("api.base.SessionManager.get_session", return_value=object()):
+            self._run_with_timeout(processor)
+        self.assertEqual(task.tries, 1)
+        self.assertIn(task, processor.failed_tasks)
+        self.assertEqual(processor.task_queue.unfinished_tasks, 0)
+
+    def test_concurrent_face_challenges_start_only_one_verification(self):
+        processor, first_task = self._make_processor(self._error_job_info())
+        second_task = main.ChapterTask(index=1, point={"id": "chapter-2", "title": "章节2"}, course=first_task.course)
+        processor.tasks = [first_task, second_task]
+        processor.worker_num = 2
+        chaoxing = Mock()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        processor.chaoxing = chaoxing
+        with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
+            "main.wait_for_face_verification", return_value=True
+        ) as wait_for_verification, unittest.mock.patch("api.base.SessionManager.get_session", return_value=object()):
+            self._run_with_timeout(processor)
+        chaoxing.get_face_qr.assert_called_once()
+        wait_for_verification.assert_called_once()
+        self.assertTrue(processor.retry_queue.empty())
+        self.assertFalse(processor.failed_tasks)
+
+    def test_forbidden_video_is_preserved_without_audio_fallback(self):
+        chaoxing = Mock()
+        chaoxing.study_video.return_value = main.StudyResult.FORBIDDEN
+        result = main.process_job(
+            chaoxing,
+            {"title": "课程"},
+            {"type": "video", "jobid": "job-1"},
+            {},
+            1.0,
+        )
+        self.assertIs(result, main.StudyResult.FORBIDDEN)
+        chaoxing.study_video.assert_called_once()
+
+    def test_chapter_propagates_face_challenge_result(self):
+        chaoxing = Mock()
+        chaoxing.rate_limiter.limit_rate.return_value = None
+        chaoxing.get_job_list.return_value = ([{"type": "video", "jobid": "job-1"}], {})
+        chaoxing.study_video.return_value = main.StudyResult.FORBIDDEN
+        result = main.process_chapter(
+            chaoxing,
+            {"title": "课程"},
+            {"id": "chapter-1", "title": "章节", "has_finished": False},
+            1.0,
+        )
+        self.assertIs(result, main.ChapterResult.FACE_CHALLENGE)
+
+    def test_forbidden_result_enum_remains_failure(self):
+        self.assertTrue(main.StudyResult.FORBIDDEN.is_failure())
 
     def test_not_open_does_not_retry_forever(self):
         processor, _ = self._make_processor(self._not_open_job_info(), max_tries=3)

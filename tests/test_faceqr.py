@@ -1,0 +1,246 @@
+import unittest
+from unittest.mock import Mock, patch
+
+import main
+
+from api.faceqr import (
+    has_face_demand,
+    parse_hidden,
+    parse_study_tokens,
+    parse_tree_enc,
+    fill_tokens_from_job,
+    poll_face_status,
+    produce_face_qr,
+)
+
+
+class FaceQrParserTests(unittest.TestCase):
+    def test_parse_tree_enc(self):
+        html = '<script>var enc = "60f046f94cbf2eb5fc76ba2d0aedd470";</script>'
+        self.assertEqual(parse_tree_enc(html), "60f046f94cbf2eb5fc76ba2d0aedd470")
+        self.assertIsNone(parse_tree_enc("<html></html>"))
+
+    def test_parse_hidden_accepts_either_attribute_order(self):
+        self.assertEqual(parse_hidden('<input id="field" value="alpha"/>', "field"), "alpha")
+        self.assertEqual(parse_hidden('<input value="beta" id="field"/>', "field"), "beta")
+        self.assertEqual(parse_hidden('<input id="empty" value=""/>', "empty"), "")
+        self.assertEqual(parse_hidden('<html></html>', "missing"), "")
+
+    def test_face_demand_requires_exact_one(self):
+        self.assertTrue(has_face_demand('<input id="videoCaptureGetQrStatuse" value="1"/>'))
+        self.assertTrue(has_face_demand('<input value="1" id="videoCaptureGetQrStatuse"/>'))
+        self.assertFalse(has_face_demand('<input id="videoCaptureGetQrStatuse" value="0"/>'))
+        self.assertFalse(has_face_demand("<html></html>"))
+
+    def test_parse_study_tokens_extracts_produce_credentials_and_fields(self):
+        html = (
+            '<input id="fcclazzIdQr" value="106478659"/>'
+            '<input value="course-1" id="fccourseIdQr"/>'
+            '<script>var qr = "/qr/produce?uuid=uuid-1&enc=enc-1&clazzid=7";</script>'
+        )
+        tokens = parse_study_tokens(html)
+        self.assertEqual(tokens["produceUuid"], "uuid-1")
+        self.assertEqual(tokens["produceEnc"], "enc-1")
+        self.assertEqual(tokens["fcclazzIdQr"], "106478659")
+        self.assertEqual(tokens["fccourseIdQr"], "course-1")
+        self.assertIsNone(parse_study_tokens("<html>no token</html>"))
+
+
+class FaceQrProtocolTests(unittest.TestCase):
+    def setUp(self):
+        self.tokens = {
+            "produceUuid": "uuid-1",
+            "produceEnc": "enc-1",
+            "fcclazzIdQr": "class-1",
+            "videoJobId": "job-1",
+            "chapterVideoObjectId": "object-1",
+            "collectionTime": "0",
+            "videoRandomCollectTime": "0",
+            "mid": "mid-1",
+            "chapterIdid": "chapter-1",
+            "fccourseIdQr": "course-1",
+            "fccpiQr": "cpi-1",
+        }
+
+    def test_fill_tokens_from_job_supplies_runtime_video_context(self):
+        result = fill_tokens_from_job(self.tokens, {"jobid": "job-2", "objectid": "object-2"}, "chapter-2")
+        self.assertEqual(result["videoJobId"], "job-2")
+        self.assertEqual(result["chapterVideoObjectId"], "object-2")
+        self.assertEqual(result["chapterIdid"], "chapter-2")
+        self.assertEqual(self.tokens["videoJobId"], "job-1")
+
+    def test_produce_qr_requests_image_and_returns_status_context(self):
+        session = Mock()
+        session.get.side_effect = [
+            Mock(json=lambda: {"url": "encoded-url", "qrcContentEnc": "qr-enc", "newUuid": "new-u", "newEnc": "new-e"}),
+            Mock(content=b"png-data"),
+        ]
+        result = produce_face_qr(session, self.tokens)
+        self.assertEqual(session.get.call_args_list[0].kwargs["params"]["videojobid"], "job-1")
+        self.assertIn("content=encoded-url&enc=qr-enc", session.get.call_args_list[1].args[0])
+        self.assertEqual(result["qr_base64"], "cG5nLWRhdGE=")
+        self.assertEqual(result["status_tokens"]["uuid"], "new-u")
+        self.assertEqual(result["status_tokens"]["chapterId"], "chapter-1")
+
+    def test_produce_qr_rejects_invalid_or_missing_url_response(self):
+        for json_result in (ValueError("bad json"), {"status": 0}):
+            session = Mock()
+            session.get.return_value.json.side_effect = json_result if isinstance(json_result, Exception) else None
+            if not isinstance(json_result, Exception):
+                session.get.return_value.json.return_value = json_result
+            with self.subTest(response=json_result), self.assertRaises(RuntimeError):
+                produce_face_qr(session, self.tokens)
+            self.assertEqual(session.get.call_count, 1)
+
+    def test_poll_status_treats_only_protocol_completion_as_done(self):
+        session = Mock()
+        session.get.return_value.status_code = 202
+        self.assertTrue(poll_face_status(session, {})["done"])
+
+        session.get.return_value.status_code = 200
+        session.get.return_value.json.return_value = {"status": 0}
+        self.assertFalse(poll_face_status(session, {})["done"])
+
+        session.get.return_value.json.side_effect = ValueError("bad json")
+        self.assertFalse(poll_face_status(session, {})["done"])
+
+
+class ChaoxingFaceQrTests(unittest.TestCase):
+    def setUp(self):
+        self.course = {"courseId": "course-1", "clazzId": "class-1", "cpi": "cpi-1"}
+        self.points = [{"id": str(index), "title": f"chapter-{index}"} for index in range(12)]
+        self.tree_html = '<script>var enc = "60f046f94cbf2eb5fc76ba2d0aedd470";</script>'
+        self.tokens_html = (
+            '<input id="videoCaptureGetQrStatuse" value="1"/>'
+            '<input id="fcclazzIdQr" value="class-1"/>'
+            '<input id="fccourseIdQr" value="course-1"/>'
+            '<input id="fccpiQr" value="cpi-1"/>'
+            '<script>"/qr/produce?uuid=u-1&enc=e-1"</script>'
+        )
+        self.payload = {"qr_base64": "cG5n", "status_tokens": {"uuid": "u"}}
+        self.session = Mock()
+        self.session.get.side_effect = lambda url, **kwargs: Mock(
+            text=self.tree_html if "studentcourse" in url else self.tokens_html
+        )
+        self.chaoxing = main.Chaoxing()
+
+    @patch("api.base.produce_face_qr", create=True)
+    @patch("api.base.SessionManager.get_session")
+    @patch("api.base.decode_course_point")
+    def test_face_qr_loads_current_video_job_when_not_provided(self, decode_points, get_session, produce):
+        decode_points.return_value = {"points": self.points}
+        get_session.return_value = self.session
+        produce.return_value = self.payload
+        self.chaoxing.get_job_list = Mock(return_value=([{"type": "video", "jobid": "j5", "objectid": "o5"}], {}))
+
+        result = self.chaoxing.get_face_qr(self.course, self.points[5])
+
+        self.assertEqual(result, ("chapter-5", self.payload))
+        self.chaoxing.get_job_list.assert_called_once_with(
+            {"courseId": "course-1", "clazzId": "class-1", "cpi": "cpi-1"}, self.points[5]
+        )
+        produce.assert_called_once()
+
+    @patch("api.base.produce_face_qr", create=True)
+    @patch("api.base.SessionManager.get_session")
+    @patch("api.base.decode_course_point")
+    def test_face_qr_prioritizes_blocked_chapter(self, decode_points, get_session, produce):
+        decode_points.return_value = {"points": self.points}
+        get_session.return_value = self.session
+        produce.return_value = self.payload
+
+        result = self.chaoxing.get_face_qr(self.course, self.points[5], {"jobid": "j5", "objectid": "o5"})
+
+        self.assertEqual(result, ("chapter-5", self.payload))
+        self.assertEqual(self.session.get.call_count, 2)
+        produce.assert_called_once()
+
+    @patch("api.base.SessionManager.get_session")
+    @patch("api.base.decode_course_point")
+    def test_face_qr_scans_at_most_ten_chapters(self, decode_points, get_session):
+        get_session.return_value = self.session
+        decode_points.return_value = {"points": self.points}
+        self.session.get.side_effect = lambda url, **kwargs: Mock(
+            text=self.tree_html if "studentcourse" in url else '<html>no face</html>'
+        )
+        result = self.chaoxing.get_face_qr(self.course, self.points[0], {"jobid": "j0", "objectid": "o0"})
+        self.assertIsNone(result)
+        self.assertEqual(self.session.get.call_count, 11)
+
+    @patch("api.base.SessionManager.get_session")
+    @patch("api.base.decode_course_point")
+    def test_face_qr_returns_none_without_tree_enc_or_points(self, decode_points, get_session):
+        get_session.return_value = self.session
+        decode_points.return_value = {"points": self.points}
+        self.session.get.side_effect = lambda url, **kwargs: Mock(text="<html></html>")
+        self.assertIsNone(self.chaoxing.get_face_qr(self.course, self.points[0], {"jobid": "j0"}))
+        self.assertEqual(self.session.get.call_count, 1)
+
+        decode_points.return_value = {"points": []}
+        self.session.get.reset_mock()
+        self.assertIsNone(self.chaoxing.get_face_qr(self.course, self.points[0], {"jobid": "j0"}))
+        self.assertEqual(self.session.get.call_count, 1)
+
+
+class CliFaceVerificationTests(unittest.TestCase):
+    def test_verification_writes_qr_polls_and_cleans_file(self):
+        with patch("main.poll_face_status", side_effect=[{"done": False}, {"done": True}]), patch(
+            "main.time.sleep"
+        ) as sleep:
+            with unittest.mock.patch("main.tempfile.NamedTemporaryFile") as named_file:
+                handle = Mock(name="qr.png")
+                handle.name = "qr.png"
+                named_file.return_value.__enter__.return_value = handle
+                named_file.return_value.__exit__.return_value = False
+                with patch("main.os.unlink") as unlink, patch("builtins.print") as output:
+                    result = main.wait_for_face_verification(
+                        {"qr_base64": "cG5n", "status_tokens": {"uuid": "u"}},
+                        "章节 1",
+                        object(),
+                    )
+
+        self.assertTrue(result)
+        handle.write.assert_called_once_with(b"png")
+        self.assertEqual(sleep.call_args_list[0].args, (3,))
+        unlink.assert_called_once_with("qr.png")
+        self.assertTrue(any("重新启动" in str(call) for call in output.call_args_list))
+
+    def test_verification_cleans_file_when_cancelled(self):
+        cancelled = unittest.mock.Mock()
+        cancelled.is_set.return_value = True
+        with patch("main.poll_face_status") as poll, patch("main.tempfile.NamedTemporaryFile") as named_file, patch(
+            "main.os.unlink"
+        ) as unlink:
+            handle = Mock(name="qr.png")
+            handle.name = "qr.png"
+            named_file.return_value.__enter__.return_value = handle
+            named_file.return_value.__exit__.return_value = False
+            result = main.wait_for_face_verification(
+                {"qr_base64": "cG5n", "status_tokens": {"uuid": "u"}},
+                "章节 1",
+                object(),
+                cancel_event=cancelled,
+            )
+        self.assertFalse(result)
+        poll.assert_not_called()
+        unlink.assert_called_once_with("qr.png")
+
+    def test_verification_cleans_file_when_interrupted(self):
+        with patch("main.poll_face_status", return_value={"done": False}), patch(
+            "main.time.sleep", side_effect=KeyboardInterrupt
+        ), patch("main.tempfile.NamedTemporaryFile") as named_file, patch("main.os.unlink") as unlink:
+            handle = Mock(name="qr.png")
+            handle.name = "qr.png"
+            named_file.return_value.__enter__.return_value = handle
+            named_file.return_value.__exit__.return_value = False
+            with self.assertRaises(KeyboardInterrupt):
+                main.wait_for_face_verification(
+                    {"qr_base64": "cG5n", "status_tokens": {"uuid": "u"}},
+                    "章节 1",
+                    object(),
+                )
+        unlink.assert_called_once_with("qr.png")
+
+
+if __name__ == "__main__":
+    unittest.main()

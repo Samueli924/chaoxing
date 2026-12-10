@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 import argparse
+import base64
 import configparser
 import enum
+import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -10,7 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 from tqdm import tqdm
 from api.answer import Tiku
-from api.base import Chaoxing, Account, StudyResult
+from api.base import Chaoxing, Account, SessionManager, StudyResult
+from api.faceqr import poll_face_status
 from api.exceptions import LoginError, InputFormatError
 from api.logger import logger
 from api.notification import Notification
@@ -32,7 +36,8 @@ class ChapterResult(enum.Enum):
     SUCCESS = 0,
     ERROR = 1,
     NOT_OPEN = 2,
-    PENDING = 3
+    FACE_CHALLENGE = 3,
+    PENDING = 4
 
 
 def log_error(func):
@@ -269,6 +274,30 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
     return chaoxing
 
 
+def wait_for_face_verification(payload: dict, chapter: str, session, cancel_event=None) -> bool:
+    image = base64.b64decode(payload["qr_base64"], validate=True)
+    qr_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as qr_file:
+            qr_path = qr_file.name
+            qr_file.write(image)
+        print(f"章节「{chapter}」需要人脸验证。请使用登录对应账号的学习通 App 扫描二维码文件: {qr_path}")
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            state = poll_face_status(session, payload["status_tokens"])
+            if state["done"]:
+                print("人脸验证已完成，请关闭程序并重新启动任务。")
+                return True
+            if cancel_event is None:
+                time.sleep(3)
+            elif cancel_event.wait(3):
+                return False
+    finally:
+        if qr_path is not None:
+            os.unlink(qr_path)
+
+
 def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, speed: float) -> StudyResult:
     """处理单个任务点"""
     # 视频任务
@@ -278,6 +307,8 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
         video_result = chaoxing.study_video(
             course, job, job_info, _speed=speed, _type="Video"
         )
+        if video_result == StudyResult.FORBIDDEN:
+            return video_result
         if video_result.is_failure():
             logger.warning("当前任务非视频任务, 正在尝试音频任务解码")
             video_result = chaoxing.study_video(
@@ -367,6 +398,9 @@ class JobProcessor:
         self.worker_num = config["jobs"]
         self.config = config
         self.retry_interval = config.get("retry_interval", 1.0)
+        self.face_challenge_lock = threading.Lock()
+        self.face_verification_complete = threading.Event()
+        self.face_verification_cancelled = threading.Event()
 
     def run(self):
         for task in self.tasks:
@@ -379,7 +413,12 @@ class JobProcessor:
 
         threading.Thread(target=self.retry_thread, daemon=True).start()
 
-        self.task_queue.join()
+        try:
+            self.task_queue.join()
+        except KeyboardInterrupt:
+            self.face_verification_cancelled.set()
+            self.task_queue.join()
+            raise
         time.sleep(0.5)
         if hasattr(self.task_queue, "shutdown"):
             self.task_queue.shutdown()
@@ -393,7 +432,48 @@ class JobProcessor:
                 logger.info("Queue shut down")
                 return
 
+            if self.face_verification_cancelled.is_set() or self.face_verification_complete.is_set():
+                self.task_queue.task_done()
+                continue
+
             task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            if self.face_verification_cancelled.is_set():
+                self.task_queue.task_done()
+                continue
+            if task.result == ChapterResult.FACE_CHALLENGE:
+                with self.face_challenge_lock:
+                    if self.face_verification_complete.is_set():
+                        self.task_queue.task_done()
+                        continue
+                    try:
+                        challenge = self.chaoxing.get_face_qr(task.course, task.point)
+                    except Exception:
+                        logger.warning("无法定位人脸验证二维码")
+                        challenge = None
+                    if challenge is None:
+                        task.result = ChapterResult.ERROR
+                    else:
+                        try:
+                            verified = wait_for_face_verification(
+                                challenge[1],
+                                challenge[0],
+                                SessionManager.get_session(),
+                                cancel_event=self.face_verification_cancelled,
+                            )
+                        except KeyboardInterrupt:
+                            self.task_queue.task_done()
+                            raise
+                        except Exception:
+                            logger.warning("人脸验证流程失败")
+                            verified = False
+                        if self.face_verification_cancelled.is_set():
+                            self.task_queue.task_done()
+                            continue
+                        if verified:
+                            self.face_verification_complete.set()
+                            self.task_queue.task_done()
+                            continue
+                        task.result = ChapterResult.ERROR
 
             match task.result:
                 case ChapterResult.SUCCESS:
@@ -478,6 +558,8 @@ def process_chapter(chaoxing: Chaoxing, course: dict[str, Any], point: dict[str,
     job_results: list[StudyResult] = []
     for job in jobs:
         result = process_job(chaoxing, course, job, job_info, speed)
+        if result == StudyResult.FORBIDDEN:
+            return ChapterResult.FACE_CHALLENGE
         job_results.append(result)
 
     for result in job_results:
@@ -661,6 +743,9 @@ def main():
         p.run()
 
         tqdm.format_sizeof = _old_format_sizeof
+
+        if p.face_verification_complete.is_set():
+            return
 
         logger.info("所有课程学习任务已完成")
         notification.send("chaoxing : 所有课程学习任务已完成")

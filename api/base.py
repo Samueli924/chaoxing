@@ -30,6 +30,13 @@ from api.decode import (
     decode_course_folder,
     decode_questions_info,
 )
+from api.faceqr import (
+    fill_tokens_from_job,
+    has_face_demand,
+    parse_study_tokens,
+    parse_tree_enc,
+    produce_face_qr,
+)
 
 
 def get_timestamp():
@@ -608,6 +615,62 @@ class Chaoxing:
         logger.trace(f"原始章节列表内容:\n{_resp.text}")
         logger.info("课程章节读取成功...")
         return decode_course_point(_resp.text)
+
+    def get_face_qr(self, course: dict, point: dict, job: dict | None = None) -> tuple[str, dict] | None:
+        session = SessionManager.get_session()
+        tree_html = session.get(
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse",
+            params={
+                "courseid": course["courseId"],
+                "clazzid": course["clazzId"],
+                "cpi": course["cpi"],
+                "ut": "s",
+            },
+        ).text
+        tree_enc = parse_tree_enc(tree_html)
+        if not tree_enc:
+            return None
+
+        points = decode_course_point(tree_html).get("points", [])
+        if not points:
+            return None
+        current_id = str(point["id"])
+        ordered = [point] + [p for p in points if str(p["id"]) != current_id]
+        course_context = {
+            "courseId": course["courseId"],
+            "clazzId": course["clazzId"],
+            "cpi": course["cpi"],
+        }
+
+        for candidate in ordered[:10]:
+            study_html = session.get(
+                "https://mooc1.chaoxing.com/mycourse/studentstudy",
+                params={
+                    "chapterId": candidate["id"],
+                    "courseId": course["courseId"],
+                    "clazzid": course["clazzId"],
+                    "cpi": course["cpi"],
+                    "enc": tree_enc,
+                    "mooc2": 1,
+                    "hidetype": 0,
+                    "fanyaVersion": 0,
+                },
+            ).text
+            if not has_face_demand(study_html):
+                continue
+            tokens = parse_study_tokens(study_html)
+            if not tokens:
+                continue
+            if str(candidate["id"]) == current_id and job is not None:
+                video_job = job
+            else:
+                jobs, _ = self.get_job_list(course_context, candidate)
+                video_job = next((item for item in jobs if item.get("type") == "video"), None)
+            if not video_job:
+                continue
+            tokens = fill_tokens_from_job(tokens, video_job, candidate["id"])
+            return candidate.get("title", ""), produce_face_qr(session, tokens)
+        return None
 
     def get_job_list(self, course: dict, point: dict) -> tuple[list[dict], dict]:
         _session = SessionManager.get_session()
