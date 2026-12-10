@@ -74,6 +74,27 @@ class JobProcessorTestCase(unittest.TestCase):
         # 未知任务类型会走 ERROR 分支，不依赖网络。
         return {"jobs": [{"type": "unknown"}], "job_info": {}}
 
+    def test_chapter_stops_before_next_job_after_cancellation(self):
+        chaoxing = Mock()
+        chaoxing.rate_limiter.limit_rate.return_value = None
+        chaoxing.get_job_list.return_value = ([{"type": "document"}, {"type": "document"}], {})
+        cancelled = threading.Event()
+
+        def finish_first_job(*args, **kwargs):
+            cancelled.set()
+            return main.StudyResult.SUCCESS
+
+        with unittest.mock.patch("main.process_job", side_effect=finish_first_job) as process_job:
+            result = main.process_chapter(
+                chaoxing,
+                {"title": "课程"},
+                {"id": "chapter-1", "title": "章节", "has_finished": False},
+                1.0,
+                cancel_event=cancelled,
+            )
+        self.assertIs(result, main.ChapterResult.ERROR)
+        process_job.assert_called_once()
+
     def test_face_challenge_preserves_the_forbidden_video_job(self):
         course = {"title": "课程"}
         point = {"id": "chapter-1", "title": "章节", "has_finished": False}
@@ -99,7 +120,8 @@ class JobProcessorTestCase(unittest.TestCase):
         blocked_job = {"jobid": "blocked", "objectid": "object-2"}
         task.face_job = blocked_job
         chaoxing = Mock()
-        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        session = object()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}}, session)
         processor.chaoxing = chaoxing
         with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
             "main.wait_for_face_verification", return_value=True
@@ -107,6 +129,7 @@ class JobProcessorTestCase(unittest.TestCase):
             self._run_with_timeout(processor)
         chaoxing.get_face_qr.assert_called_once_with(task.course, task.point, blocked_job)
         wait_for_verification.assert_called_once()
+        self.assertIs(wait_for_verification.call_args.args[2], session)
         self.assertEqual(task.tries, 0)
         self.assertTrue(processor.retry_queue.empty())
         self.assertNotIn(task, processor.failed_tasks)
@@ -115,7 +138,8 @@ class JobProcessorTestCase(unittest.TestCase):
     def test_verification_error_does_not_leave_queue_unfinished(self):
         processor, task = self._make_processor(self._error_job_info(), max_tries=1)
         chaoxing = Mock()
-        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        session = object()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}}, session)
         processor.chaoxing = chaoxing
         with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
             "main.wait_for_face_verification", side_effect=RuntimeError("poll failed")
@@ -131,9 +155,16 @@ class JobProcessorTestCase(unittest.TestCase):
         processor.tasks = [first_task, second_task]
         processor.worker_num = 2
         chaoxing = Mock()
-        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
+        session = object()
+        chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}}, session)
         processor.chaoxing = chaoxing
-        with unittest.mock.patch("main.process_chapter", return_value=main.ChapterResult.FACE_CHALLENGE), unittest.mock.patch(
+        barrier = threading.Barrier(2)
+
+        def challenge_after_both_workers_arrive(*args, **kwargs):
+            barrier.wait(timeout=2)
+            return main.ChapterResult.FACE_CHALLENGE
+
+        with unittest.mock.patch("main.process_chapter", side_effect=challenge_after_both_workers_arrive), unittest.mock.patch(
             "main.wait_for_face_verification", return_value=True
         ) as wait_for_verification, unittest.mock.patch("api.base.SessionManager.get_session", return_value=object()):
             self._run_with_timeout(processor)

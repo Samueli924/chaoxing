@@ -1,5 +1,6 @@
 import base64
 import re
+from urllib.parse import quote
 
 import requests
 
@@ -82,8 +83,8 @@ def produce_face_qr(session, tokens: dict) -> dict:
         raise RuntimeError("二维码生成响应缺少状态凭据")
 
     qr_url = (
-        f"{MOOC1}/mooc-ans/phone/course/qrc?content={data['url']}"
-        f"&enc={data['qrcContentEnc']}"
+        f"{MOOC1}/mooc-ans/phone/course/qrc?content={quote(data['url'], safe='%:/?')}"
+        f"&enc={quote(data['qrcContentEnc'], safe='')}"
     )
     image_response = session.get(qr_url)
     try:
@@ -127,11 +128,17 @@ def poll_face_status(session, status_tokens: dict) -> dict:
         },
     )
     if response.status_code == 202:
-        return {"done": True, "status": 202, "code": None}
+        return {"done": True, "failed": False, "status": 202, "code": None}
+    if response.status_code != 200:
+        return {"done": False, "failed": True, "status": response.status_code, "code": None}
     try:
         data = response.json()
     except ValueError:
-        return {"done": False, "status": response.status_code, "code": None}
+        return {"done": False, "failed": True, "status": response.status_code, "code": None}
     status = data.get("status") if isinstance(data, dict) else None
     code = data.get("code") if isinstance(data, dict) else None
-    return {"done": status == 1, "status": status, "code": code}
+    if status == 0:
+        return {"done": False, "failed": False, "status": status, "code": code}
+    if status == 1:
+        return {"done": True, "failed": False, "status": status, "code": code}
+    return {"done": False, "failed": True, "status": status, "code": code}

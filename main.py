@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from tqdm import tqdm
 from api.answer import Tiku
-from api.base import Chaoxing, Account, SessionManager, StudyResult
+from api.base import Chaoxing, Account, StudyResult
 from api.faceqr import poll_face_status
 from api.exceptions import LoginError, InputFormatError
 from api.logger import logger
@@ -286,6 +286,8 @@ def wait_for_face_verification(payload: dict, chapter: str, session, cancel_even
             if cancel_event is not None and cancel_event.is_set():
                 return False
             state = poll_face_status(session, payload["status_tokens"])
+            if state["failed"]:
+                raise RuntimeError("人脸验证状态查询失败")
             if state["done"]:
                 print("人脸验证已完成，请关闭程序并重新启动任务。")
                 return True
@@ -298,21 +300,31 @@ def wait_for_face_verification(payload: dict, chapter: str, session, cancel_even
             os.unlink(qr_path)
 
 
-def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, speed: float) -> StudyResult:
+def process_job(
+    chaoxing: Chaoxing,
+    course: dict,
+    job: dict,
+    job_info: dict,
+    speed: float,
+    cancel_event=None,
+) -> StudyResult:
     """处理单个任务点"""
     # 视频任务
     if job["type"] == "video":
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         # 超星的接口没有返回当前任务是否为Audio音频任务
         video_result = chaoxing.study_video(
-            course, job, job_info, _speed=speed, _type="Video"
+            course, job, job_info, _speed=speed, _type="Video", cancel_event=cancel_event
         )
         if video_result == StudyResult.FORBIDDEN:
             return video_result
         if video_result.is_failure():
+            if cancel_event is not None and cancel_event.is_set():
+                return video_result
             logger.warning("当前任务非视频任务, 正在尝试音频任务解码")
             video_result = chaoxing.study_video(
-                course, job, job_info, _speed=speed, _type="Audio")
+                course, job, job_info, _speed=speed, _type="Audio", cancel_event=cancel_event
+            )
         if video_result.is_failure():
             logger.warning(
                 f"出现异常任务 -> 任务章节: {course['title']} 任务ID: {job['jobid']}, 已跳过"
@@ -438,7 +450,12 @@ class JobProcessor:
                 continue
 
             task.result = process_chapter(
-                self.chaoxing, task.course, task.point, self.speed, task=task
+                self.chaoxing,
+                task.course,
+                task.point,
+                self.speed,
+                task=task,
+                cancel_event=self.face_verification_cancelled,
             )
             if self.face_verification_cancelled.is_set():
                 self.task_queue.task_done()
@@ -462,7 +479,7 @@ class JobProcessor:
                             verified = wait_for_face_verification(
                                 challenge[1],
                                 challenge[0],
-                                SessionManager.get_session(),
+                                challenge[2],
                                 cancel_event=self.face_verification_cancelled,
                             )
                         except KeyboardInterrupt:
@@ -476,6 +493,7 @@ class JobProcessor:
                             continue
                         if verified:
                             self.face_verification_complete.set()
+                            self.face_verification_cancelled.set()
                             self.task_queue.task_done()
                             continue
                         task.result = ChapterResult.ERROR
@@ -541,6 +559,7 @@ def process_chapter(
     point: dict[str, Any],
     speed: float,
     task: ChapterTask | None = None,
+    cancel_event=None,
 ) -> ChapterResult:
     """处理单个章节"""
     logger.info(f'当前章节: {point["title"]}')
@@ -568,7 +587,9 @@ def process_chapter(
 
     job_results: list[StudyResult] = []
     for job in jobs:
-        result = process_job(chaoxing, course, job, job_info, speed)
+        if cancel_event is not None and cancel_event.is_set():
+            return ChapterResult.ERROR
+        result = process_job(chaoxing, course, job, job_info, speed, cancel_event=cancel_event)
         if result == StudyResult.FORBIDDEN:
             if task is not None:
                 task.face_job = job
