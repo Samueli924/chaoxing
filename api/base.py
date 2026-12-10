@@ -934,6 +934,8 @@ class Chaoxing:
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
         _info_url = f"https://mooc1.chaoxing.com/ananas/status/{_job['objectid']}?k={self.get_fid()}&flag=normal"
         _video_info = _session.get(_info_url, headers=headers).json()
+        if cancel_event is not None and cancel_event.is_set():
+            return StudyResult.TIMEOUT
 
         if _video_info["status"] != "success":
             logger.error(f"Unknown status: {_video_info['status']}")

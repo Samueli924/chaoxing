@@ -19,6 +19,36 @@ from api.faceqr import (
 
 class FaceQrParserTests(unittest.TestCase):
     @patch("api.base.SessionManager.get_session")
+    def test_cancel_during_video_metadata_skips_initial_progress_report(self, get_session):
+        cancelled = threading.Event()
+        session = Mock()
+
+        def get_video_metadata(*args, **kwargs):
+            cancelled.set()
+            response = Mock()
+            response.json.return_value = {
+                "status": "success", "dtoken": "d", "crc": "c", "key": "k", "duration": "100"
+            }
+            return response
+
+        session.get.side_effect = get_video_metadata
+        get_session.return_value = session
+        chaoxing = main.Chaoxing()
+
+        with patch.object(chaoxing, "get_fid", return_value="fid"), patch.object(
+            chaoxing, "video_progress_log"
+        ) as report:
+            result = chaoxing.study_video(
+                {"clazzId": "class-1"},
+                {"objectid": "object-1", "playTime": 0, "name": "video"},
+                {},
+                cancel_event=cancelled,
+            )
+
+        self.assertIs(result, main.StudyResult.TIMEOUT)
+        report.assert_not_called()
+
+    @patch("api.base.SessionManager.get_session")
     def test_cancelled_video_stops_before_next_progress_report(self, get_session):
         cancelled = threading.Event()
         session = Mock()
