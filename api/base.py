@@ -30,6 +30,13 @@ from api.decode import (
     decode_course_folder,
     decode_questions_info,
 )
+from api.faceqr import (
+    fill_tokens_from_job,
+    has_face_demand,
+    parse_study_tokens,
+    parse_tree_enc,
+    produce_face_qr,
+)
 
 
 def get_timestamp():
@@ -609,6 +616,65 @@ class Chaoxing:
         logger.info("课程章节读取成功...")
         return decode_course_point(_resp.text)
 
+    def get_face_qr(self, course: dict, point: dict, job: dict | None = None) -> tuple[str, dict, requests.Session] | None:
+        session = SessionManager.get_session()
+        tree_html = session.get(
+            "https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse",
+            params={
+                "courseid": course["courseId"],
+                "clazzid": course["clazzId"],
+                "cpi": course["cpi"],
+                "ut": "s",
+            },
+        ).text
+        tree_enc = parse_tree_enc(tree_html)
+        if not tree_enc:
+            return None
+
+        current_id = str(point["id"])
+        study_html = session.get(
+            "https://mooc1.chaoxing.com/mycourse/studentstudy",
+            params={
+                "chapterId": current_id,
+                "courseId": course["courseId"],
+                "clazzid": course["clazzId"],
+                "cpi": course["cpi"],
+                "enc": tree_enc,
+                "mooc2": 1,
+                "hidetype": 0,
+                "fanyaVersion": 0,
+            },
+        ).text
+        tokens = parse_study_tokens(study_html)
+        if not tokens:
+            return None
+
+        course_context = {
+            "courseId": course["courseId"],
+            "clazzId": course["clazzId"],
+            "cpi": course["cpi"],
+        }
+        if job is None:
+            if not has_face_demand(study_html):
+                return None
+            jobs, _ = self.get_job_list(course_context, point)
+            candidates = [item for item in jobs if item.get("type") == "video"]
+            page_jobid = tokens.get("videoJobId")
+            page_objectid = tokens.get("chapterVideoObjectId")
+            if page_jobid or page_objectid:
+                candidates = [
+                    item for item in candidates
+                    if (not page_jobid or str(item.get("jobid", "")) == page_jobid)
+                    and (not page_objectid or str(item.get("objectid", "")) == page_objectid)
+                ]
+            if len(candidates) != 1:
+                return None
+            job = candidates[0]
+
+        tokens = fill_tokens_from_job(tokens, job, current_id)
+        payload = produce_face_qr(session, tokens)
+        return point.get("title", ""), payload, session
+
     def get_job_list(self, course: dict, point: dict) -> tuple[list[dict], dict]:
         _session = SessionManager.get_session()
         self.rate_limiter.limit_rate()
@@ -852,13 +918,46 @@ class Chaoxing:
                 logger.trace(f"关闭进度条失败: {e}")
         return None
 
-    def study_video(self, _course, _job, _job_info, _speed: float = 1.0,
-                    _type: Literal["Video", "Audio"] = "Video") -> StudyResult:
+    def _update_video_progress_display(self, pbar, duration: int, play_time: float, video_name: str):
+        try:
+            manual_locked = TikuManual._manual_lock.locked()
+        except Exception as exc:
+            logger.trace(f"无法检查手动锁状态: {exc}")
+            manual_locked = False
+
+        if manual_locked:
+            return self._close_pbar_safe(pbar)
+        if pbar is None:
+            pbar = tqdm(
+                total=duration,
+                initial=int(play_time),
+                desc=video_name,
+                unit_scale=True,
+                bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}',
+                leave=False,
+            )
+        pbar.n = int(play_time)
+        pbar.refresh()
+        return pbar
+
+    def study_video(
+        self,
+        _course,
+        _job,
+        _job_info,
+        _speed: float = 1.0,
+        _type: Literal["Video", "Audio"] = "Video",
+        cancel_event=None,
+    ) -> StudyResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return StudyResult.TIMEOUT
         _session = SessionManager.get_session()
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
         _info_url = f"https://mooc1.chaoxing.com/ananas/status/{_job['objectid']}?k={self.get_fid()}&flag=normal"
         _video_info = _session.get(_info_url, headers=headers).json()
+        if cancel_event is not None and cancel_event.is_set():
+            return StudyResult.TIMEOUT
 
         if _video_info["status"] != "success":
             logger.error(f"Unknown status: {_video_info['status']}")
@@ -892,6 +991,8 @@ class Chaoxing:
         pbar = None
         try:
             while not passed:
+                if cancel_event is not None and cancel_event.is_set():
+                    return StudyResult.TIMEOUT
                 # Sometimes the last request needs to be sent several times to complete the task
                 if play_time - last_log_time >= wait_time or play_time == duration:
 
@@ -937,21 +1038,9 @@ class Chaoxing:
                 last_iter = time.time()
                 play_time = min(duration, play_time + dt)
 
-                # 检查手动模式锁是否被锁定
-                manual_locked = False
-                try:
-                    manual_locked = TikuManual._manual_lock.locked()
-                except Exception as e:
-                    logger.trace(f"无法检查手动锁状态: {e}")
-
-                if manual_locked:
-                    pbar = self._close_pbar_safe(pbar)
-                else:
-                    if pbar is None:
-                        pbar = tqdm(total=duration, initial=int(play_time), desc=_job["name"],
-                                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}', leave=False)
-                    pbar.n = int(play_time)
-                    pbar.refresh()
+                pbar = self._update_video_progress_display(
+                    pbar, duration, play_time, _job["name"]
+                )
 
                 time.sleep(gc.THRESHOLD)
         finally:
