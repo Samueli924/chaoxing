@@ -345,6 +345,21 @@ class CliFaceVerificationTests(unittest.TestCase):
         unlink.assert_called_once_with("qr.png")
         self.assertTrue(any("重新启动" in str(call) for call in output.call_args_list))
 
+    def test_missing_qr_file_does_not_turn_success_into_failure(self):
+        with patch("main.poll_face_status", return_value={"done": True, "failed": False}), patch(
+            "main.tempfile.NamedTemporaryFile"
+        ) as named_file, patch("main.os.unlink", side_effect=FileNotFoundError), patch("builtins.print"):
+            handle = Mock(name="qr.png")
+            handle.name = "qr.png"
+            named_file.return_value.__enter__.return_value = handle
+            named_file.return_value.__exit__.return_value = False
+            result = main.wait_for_face_verification(
+                {"qr_base64": "cG5n", "status_tokens": {"uuid": "u"}},
+                "章节 1",
+                object(),
+            )
+        self.assertTrue(result)
+
     def test_verification_stops_and_cleans_file_when_status_fails(self):
         with patch("main.poll_face_status", return_value={"done": False, "failed": True}), patch(
             "main.tempfile.NamedTemporaryFile"

@@ -4,7 +4,7 @@ import os
 import sys
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -73,6 +73,28 @@ class JobProcessorTestCase(unittest.TestCase):
     def _error_job_info(self):
         # 未知任务类型会走 ERROR 分支，不依赖网络。
         return {"jobs": [{"type": "unknown"}], "job_info": {}}
+
+    def test_keyboard_interrupt_bounds_queue_shutdown_wait(self):
+        processor, _ = self._make_processor(self._error_job_info())
+        processor.task_queue.unfinished_tasks = 1
+        with patch.object(processor.task_queue, "join", side_effect=KeyboardInterrupt) as join, patch(
+            "main.time.monotonic", side_effect=[0, 6]
+        ), patch("main.threading.Thread.start"), patch("main.time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                processor.run()
+        self.assertTrue(processor.face_verification_cancelled.is_set())
+        join.assert_called_once()
+
+    def test_second_keyboard_interrupt_escapes_shutdown_wait(self):
+        processor, _ = self._make_processor(self._error_job_info())
+        processor.task_queue.unfinished_tasks = 1
+        with patch.object(processor.task_queue, "join", side_effect=KeyboardInterrupt) as join, patch(
+            "main.time.monotonic", side_effect=[0, KeyboardInterrupt]
+        ), patch("main.threading.Thread.start"), patch("main.time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                processor.run()
+        self.assertTrue(processor.face_verification_cancelled.is_set())
+        join.assert_called_once()
 
     def test_chapter_stops_before_next_job_after_cancellation(self):
         chaoxing = Mock()

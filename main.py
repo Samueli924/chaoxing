@@ -297,7 +297,10 @@ def wait_for_face_verification(payload: dict, chapter: str, session, cancel_even
                 return False
     finally:
         if qr_path is not None:
-            os.unlink(qr_path)
+            try:
+                os.unlink(qr_path)
+            except FileNotFoundError:
+                pass
 
 
 def process_job(
@@ -430,7 +433,9 @@ class JobProcessor:
             self.task_queue.join()
         except KeyboardInterrupt:
             self.face_verification_cancelled.set()
-            self.task_queue.join()
+            deadline = time.monotonic() + 5
+            while self.task_queue.unfinished_tasks and time.monotonic() < deadline:
+                time.sleep(0.1)
             raise
         time.sleep(0.5)
         if hasattr(self.task_queue, "shutdown"):
