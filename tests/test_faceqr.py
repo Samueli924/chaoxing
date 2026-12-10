@@ -18,6 +18,29 @@ from api.faceqr import (
 
 
 class FaceQrParserTests(unittest.TestCase):
+    def test_video_progress_display_closes_bar_in_manual_mode(self):
+        chaoxing = main.Chaoxing()
+        progress = Mock()
+        with patch("api.base.TikuManual") as manual_mode:
+            manual_mode._manual_lock.locked.return_value = True
+            result = chaoxing._update_video_progress_display(progress, 100, 20, "video")
+        self.assertIsNone(result)
+        self.assertFalse(progress.leave)
+        progress.close.assert_called_once()
+
+    def test_video_progress_display_updates_bar_in_normal_mode(self):
+        chaoxing = main.Chaoxing()
+        progress = Mock()
+        with patch("api.base.TikuManual") as manual_mode, patch(
+            "api.base.tqdm", return_value=progress
+        ) as tqdm_mock:
+            manual_mode._manual_lock.locked.return_value = False
+            result = chaoxing._update_video_progress_display(None, 100, 20, "video")
+        self.assertIs(result, progress)
+        tqdm_mock.assert_called_once()
+        self.assertEqual(progress.n, 20)
+        progress.refresh.assert_called_once()
+
     @patch("api.base.SessionManager.get_session")
     def test_cancel_during_video_metadata_skips_initial_progress_report(self, get_session):
         cancelled = threading.Event()

@@ -918,6 +918,28 @@ class Chaoxing:
                 logger.trace(f"关闭进度条失败: {e}")
         return None
 
+    def _update_video_progress_display(self, pbar, duration: int, play_time: float, video_name: str):
+        try:
+            manual_locked = TikuManual._manual_lock.locked()
+        except Exception as exc:
+            logger.trace(f"无法检查手动锁状态: {exc}")
+            manual_locked = False
+
+        if manual_locked:
+            return self._close_pbar_safe(pbar)
+        if pbar is None:
+            pbar = tqdm(
+                total=duration,
+                initial=int(play_time),
+                desc=video_name,
+                unit_scale=True,
+                bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}',
+                leave=False,
+            )
+        pbar.n = int(play_time)
+        pbar.refresh()
+        return pbar
+
     def study_video(
         self,
         _course,
@@ -1016,21 +1038,9 @@ class Chaoxing:
                 last_iter = time.time()
                 play_time = min(duration, play_time + dt)
 
-                # 检查手动模式锁是否被锁定
-                manual_locked = False
-                try:
-                    manual_locked = TikuManual._manual_lock.locked()
-                except Exception as e:
-                    logger.trace(f"无法检查手动锁状态: {e}")
-
-                if manual_locked:
-                    pbar = self._close_pbar_safe(pbar)
-                else:
-                    if pbar is None:
-                        pbar = tqdm(total=duration, initial=int(play_time), desc=_job["name"],
-                                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}', leave=False)
-                    pbar.n = int(play_time)
-                    pbar.refresh()
+                pbar = self._update_video_progress_display(
+                    pbar, duration, play_time, _job["name"]
+                )
 
                 time.sleep(gc.THRESHOLD)
         finally:
