@@ -135,4 +135,3 @@ def poll_face_status(session, status_tokens: dict) -> dict:
     status = data.get("status") if isinstance(data, dict) else None
     code = data.get("code") if isinstance(data, dict) else None
     return {"done": status == 1, "status": status, "code": code}
-
