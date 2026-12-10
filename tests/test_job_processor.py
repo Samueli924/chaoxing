@@ -74,8 +74,30 @@ class JobProcessorTestCase(unittest.TestCase):
         # 未知任务类型会走 ERROR 分支，不依赖网络。
         return {"jobs": [{"type": "unknown"}], "job_info": {}}
 
+    def test_face_challenge_preserves_the_forbidden_video_job(self):
+        course = {"title": "课程"}
+        point = {"id": "chapter-1", "title": "章节", "has_finished": False}
+        first_job = {"type": "video", "jobid": "first", "name": "视频一"}
+        blocked_job = {"type": "video", "jobid": "blocked", "name": "视频二"}
+        task = main.ChapterTask(index=0, point=point, course=course)
+        chaoxing = Mock()
+        chaoxing.rate_limiter.limit_rate.return_value = None
+        chaoxing.get_job_list.return_value = ([first_job, blocked_job], {})
+        chaoxing.study_video.side_effect = [
+            main.StudyResult.ERROR,
+            main.StudyResult.ERROR,
+            main.StudyResult.FORBIDDEN,
+        ]
+
+        result = main.process_chapter(chaoxing, course, point, 1.0, task=task)
+
+        self.assertIs(result, main.ChapterResult.FACE_CHALLENGE)
+        self.assertIs(task.face_job, blocked_job)
+
     def test_face_challenge_runs_verification_without_retry(self):
         processor, task = self._make_processor(self._error_job_info())
+        blocked_job = {"jobid": "blocked", "objectid": "object-2"}
+        task.face_job = blocked_job
         chaoxing = Mock()
         chaoxing.get_face_qr.return_value = ("章节", {"qr_base64": "cG5n", "status_tokens": {}})
         processor.chaoxing = chaoxing
@@ -83,7 +105,7 @@ class JobProcessorTestCase(unittest.TestCase):
             "main.wait_for_face_verification", return_value=True
         ) as wait_for_verification, unittest.mock.patch("api.base.SessionManager.get_session", return_value=object()):
             self._run_with_timeout(processor)
-        chaoxing.get_face_qr.assert_called_once_with(task.course, task.point)
+        chaoxing.get_face_qr.assert_called_once_with(task.course, task.point, blocked_job)
         wait_for_verification.assert_called_once()
         self.assertEqual(task.tries, 0)
         self.assertTrue(processor.retry_queue.empty())

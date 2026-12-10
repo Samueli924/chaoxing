@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
 import main
 
 from api.faceqr import (
@@ -73,14 +74,42 @@ class FaceQrProtocolTests(unittest.TestCase):
         session = Mock()
         session.get.side_effect = [
             Mock(json=lambda: {"url": "encoded-url", "qrcContentEnc": "qr-enc", "newUuid": "new-u", "newEnc": "new-e"}),
-            Mock(content=b"png-data"),
+            Mock(content=b"\x89PNG\r\n\x1a\nimage-data"),
         ]
         result = produce_face_qr(session, self.tokens)
         self.assertEqual(session.get.call_args_list[0].kwargs["params"]["videojobid"], "job-1")
         self.assertIn("content=encoded-url&enc=qr-enc", session.get.call_args_list[1].args[0])
-        self.assertEqual(result["qr_base64"], "cG5nLWRhdGE=")
+        self.assertEqual(result["qr_base64"], "iVBORw0KGgppbWFnZS1kYXRh")
         self.assertEqual(result["status_tokens"]["uuid"], "new-u")
         self.assertEqual(result["status_tokens"]["chapterId"], "chapter-1")
+
+    def test_produce_qr_rejects_missing_status_credentials(self):
+        session = Mock()
+        session.get.return_value.json.return_value = {
+            "url": "encoded-url",
+            "qrcContentEnc": "qr-enc",
+        }
+        with self.assertRaisesRegex(RuntimeError, "状态凭据"):
+            produce_face_qr(session, self.tokens)
+        self.assertEqual(session.get.call_count, 1)
+
+    def test_produce_qr_rejects_failed_image_response(self):
+        session = Mock()
+        session.get.side_effect = [
+            Mock(json=lambda: {"url": "encoded-url", "qrcContentEnc": "qr-enc", "newUuid": "u", "newEnc": "e"}),
+            Mock(raise_for_status=Mock(side_effect=requests.HTTPError("403")), content=b""),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "图片请求失败"):
+            produce_face_qr(session, self.tokens)
+
+    def test_produce_qr_rejects_non_png_image(self):
+        session = Mock()
+        session.get.side_effect = [
+            Mock(json=lambda: {"url": "encoded-url", "qrcContentEnc": "qr-enc", "newUuid": "u", "newEnc": "e"}),
+            Mock(content=b"not an image"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "PNG"):
+            produce_face_qr(session, self.tokens)
 
     def test_produce_qr_rejects_invalid_or_missing_url_response(self):
         for json_result in (ValueError("bad json"), {"status": 0}):
@@ -92,14 +121,19 @@ class FaceQrProtocolTests(unittest.TestCase):
                 produce_face_qr(session, self.tokens)
             self.assertEqual(session.get.call_count, 1)
 
-    def test_poll_status_treats_only_protocol_completion_as_done(self):
+    def test_poll_status_accepts_only_success_protocol_values(self):
         session = Mock()
         session.get.return_value.status_code = 202
         self.assertTrue(poll_face_status(session, {})["done"])
 
         session.get.return_value.status_code = 200
-        session.get.return_value.json.return_value = {"status": 0}
-        self.assertFalse(poll_face_status(session, {})["done"])
+        session.get.return_value.json.return_value = {"status": 1}
+        self.assertTrue(poll_face_status(session, {})["done"])
+
+        for status in (0, -1, 2, None):
+            session.get.return_value.json.return_value = {"status": status}
+            with self.subTest(status=status):
+                self.assertFalse(poll_face_status(session, {})["done"])
 
         session.get.return_value.json.side_effect = ValueError("bad json")
         self.assertFalse(poll_face_status(session, {})["done"])

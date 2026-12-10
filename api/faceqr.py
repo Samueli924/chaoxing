@@ -1,6 +1,8 @@
 import base64
 import re
 
+import requests
+
 MOOC1 = "https://mooc1.chaoxing.com"
 
 _HIDDEN_IDS = (
@@ -76,14 +78,23 @@ def produce_face_qr(session, tokens: dict) -> dict:
         raise RuntimeError("二维码生成响应不是有效 JSON") from exc
     if not isinstance(data, dict) or not data.get("url"):
         raise RuntimeError("二维码生成响应缺少 URL")
+    if not data.get("qrcContentEnc") or not data.get("newUuid") or not data.get("newEnc"):
+        raise RuntimeError("二维码生成响应缺少状态凭据")
 
     qr_url = (
         f"{MOOC1}/mooc-ans/phone/course/qrc?content={data['url']}"
-        f"&enc={data.get('qrcContentEnc', '')}"
+        f"&enc={data['qrcContentEnc']}"
     )
     image_response = session.get(qr_url)
+    try:
+        image_response.raise_for_status()
+    except requests.RequestException as exc:
+        raise RuntimeError("二维码图片请求失败") from exc
+    image = image_response.content
+    if not image.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("二维码图片响应不是有效 PNG")
     return {
-        "qr_base64": base64.b64encode(image_response.content).decode("ascii"),
+        "qr_base64": base64.b64encode(image).decode("ascii"),
         "status_tokens": {
             "uuid": data.get("newUuid", ""),
             "enc": data.get("newEnc", ""),
@@ -123,6 +134,5 @@ def poll_face_status(session, status_tokens: dict) -> dict:
         return {"done": False, "status": response.status_code, "code": None}
     status = data.get("status") if isinstance(data, dict) else None
     code = data.get("code") if isinstance(data, dict) else None
-    return {"done": status not in (0, None), "status": status, "code": code}
-
+    return {"done": status == 1, "status": status, "code": code}
 

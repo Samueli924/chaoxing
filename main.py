@@ -372,6 +372,7 @@ class ChapterTask:
     course: dict[str, Any]
     result: ChapterResult = ChapterResult.PENDING
     tries: int = 0
+    face_job: dict | None = None
 
     def __lt__(self, other):
         """比较两个任务的索引大小，用于优先级队列排序."""
@@ -436,7 +437,9 @@ class JobProcessor:
                 self.task_queue.task_done()
                 continue
 
-            task.result = process_chapter(self.chaoxing, task.course, task.point, self.speed)
+            task.result = process_chapter(
+                self.chaoxing, task.course, task.point, self.speed, task=task
+            )
             if self.face_verification_cancelled.is_set():
                 self.task_queue.task_done()
                 continue
@@ -446,7 +449,9 @@ class JobProcessor:
                         self.task_queue.task_done()
                         continue
                     try:
-                        challenge = self.chaoxing.get_face_qr(task.course, task.point)
+                        challenge = self.chaoxing.get_face_qr(
+                            task.course, task.point, task.face_job
+                        )
                     except Exception:
                         logger.warning("无法定位人脸验证二维码")
                         challenge = None
@@ -530,7 +535,13 @@ class JobProcessor:
             pass
 
 
-def process_chapter(chaoxing: Chaoxing, course: dict[str, Any], point: dict[str, Any], speed: float) -> ChapterResult:
+def process_chapter(
+    chaoxing: Chaoxing,
+    course: dict[str, Any],
+    point: dict[str, Any],
+    speed: float,
+    task: ChapterTask | None = None,
+) -> ChapterResult:
     """处理单个章节"""
     logger.info(f'当前章节: {point["title"]}')
 
@@ -559,6 +570,8 @@ def process_chapter(chaoxing: Chaoxing, course: dict[str, Any], point: dict[str,
     for job in jobs:
         result = process_job(chaoxing, course, job, job_info, speed)
         if result == StudyResult.FORBIDDEN:
+            if task is not None:
+                task.face_job = job
             return ChapterResult.FACE_CHALLENGE
         job_results.append(result)
 
