@@ -390,6 +390,29 @@ def _process_work_task(card: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _submitted_work_status(soup: BeautifulSoup) -> Optional[str]:
+    """Identify submitted quizzes only on read-only result pages."""
+    if soup.select_one(
+        '[name="answerwqbid"], #answerwqbid, '
+        ':is(.singleQuesId textarea, .singleQuesId input, form [name^="answer"])'
+        ':not([type="hidden"]):not([disabled]):not([readonly])'
+    ):
+        return None
+    text = re.sub(r"\s+", "", soup.get_text())
+    record = re.search(r"第\d+次作答", text)
+    answers = "我的答案" in text
+    if re.search(r"本次成绩[:：]?\d+(?:\.\d+)?分", text) and (record or answers):
+        return "已出成绩"
+    if answers and "正确答案" in text:
+        return "已批阅"
+    if (record or answers or "章节测验" in text) and any(
+        re.sub(r"\s+", "", tag) in {"已提交", "已交卷", "已提交，待批阅", "已提交待批阅"}
+        for tag in soup.stripped_strings
+    ):
+        return "已提交"
+    return None
+
+
 def decode_questions_info(html_content: str) -> Dict[str, Any]:
     """
     解析题目信息，提取表单数据和问题列表
@@ -398,9 +421,14 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
         html_content: 题目页面HTML内容
         
     Returns:
-        包含表单数据和问题列表的字典
+        包含表单数据和问题列表的字典，已交卷的只读页返回 submitted_status
     """
     soup = BeautifulSoup(html_content, "lxml")
+    status = _submitted_work_status(soup)
+    if status:
+        return {"submitted_status": status, "questions": []}
+    if not soup.find("form"):
+        return {"questions": []}
     form_data = _extract_form_data(soup)
 
     # 检查是否存在字体加密

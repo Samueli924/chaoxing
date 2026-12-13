@@ -1036,7 +1036,7 @@ class Chaoxing:
 
             questions = decode_questions_info(_resp.text)
 
-            if _resp.status_code == 200 and questions.get("questions"):
+            if _resp.status_code == 200 and (questions.get("submitted_status") or questions.get("questions")):
                 return _resp, questions
 
             logger.warning(
@@ -1067,6 +1067,9 @@ class Chaoxing:
             questions = {}
             try:
                 final_resp, questions = fetch_response_with_retry()
+                if status := questions.get("submitted_status"):
+                    logger.info(f"章节测验{status}，跳过作答和重试（{_job.get('title') or _job['jobid']}）")
+                    return StudyResult.SUCCESS
             except PermissionError as e:
                 logger.warning(f"跳过章节检测: {e}")
                 return StudyResult.SUCCESS
