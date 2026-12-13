@@ -391,11 +391,11 @@ def _process_work_task(card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _submitted_work_status(soup: BeautifulSoup) -> Optional[str]:
-    """仅识别只读测验结果，避免将视频完成标记或历史成绩当成本次交卷。"""
+    """Identify submitted quizzes only on read-only result pages."""
     if soup.select_one(
-        '[name="answerwqbid"], #answerwqbid, .singleQuesId textarea, '
-        '.singleQuesId input:not([type="hidden"]):not([disabled]), '
-        'form [name^="answer"]:not([type="hidden"]):not([disabled])'
+        '[name="answerwqbid"], #answerwqbid, '
+        ':is(.singleQuesId textarea, .singleQuesId input, form [name^="answer"])'
+        ':not([type="hidden"]):not([disabled]):not([readonly])'
     ):
         return None
     text = re.sub(r"\s+", "", soup.get_text())
@@ -406,7 +406,7 @@ def _submitted_work_status(soup: BeautifulSoup) -> Optional[str]:
     if answers and "正确答案" in text:
         return "已批阅"
     if (record or answers or "章节测验" in text) and any(
-        tag in {"已提交", "已交卷", "已提交，待批阅", "已提交待批阅"}
+        re.sub(r"\s+", "", tag) in {"已提交", "已交卷", "已提交，待批阅", "已提交待批阅"}
         for tag in soup.stripped_strings
     ):
         return "已提交"

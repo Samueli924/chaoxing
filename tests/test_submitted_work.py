@@ -36,6 +36,26 @@ class SubmittedWorkTest(unittest.TestCase):
             with self.subTest(html=html):
                 self.assertTrue(decode_questions_info(html).get("submitted_status"))
 
+    def test_read_only_controls_on_result_page(self):
+        for control in [
+            '<textarea disabled></textarea>', '<textarea readonly></textarea>',
+            '<input name="answer1" readonly>', '<input name="answer1" disabled>',
+        ]:
+            with self.subTest(control=control):
+                html = f'<div class="singleQuesId">{control}</div>第1次作答 本次成绩：0分'
+                self.assertEqual(decode_questions_info(html).get("submitted_status"), "已出成绩")
+
+    def test_pending_review_whitespace(self):
+        html = "<div>章节测验</div><b>已提交，\n 待批阅</b>"
+        self.assertEqual(decode_questions_info(html).get("submitted_status"), "已提交")
+        self.assertNotIn("submitted_status", decode_questions_info(html.replace("已提交", "未提交")))
+
+    def test_editable_control_takes_priority(self):
+        for control in ['<textarea></textarea>', '<input type="text">', '<input type="radio">']:
+            with self.subTest(control=control):
+                html = RESULT + f'<div class="singleQuesId"><input disabled>{control}</div>'
+                self.assertNotIn("submitted_status", decode_questions_info(html))
+
     def test_do_not_skip_other_pages(self):
         for html in [
             "任务点已完成", "章节测验 未提交", "请重新登录", "<form></form>",
