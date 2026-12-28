@@ -33,6 +33,18 @@ def tqdm_sink(msg):
     tqdm_stream.flush()
 
 
+def use_terminal_colors(stream):
+    """重定向、无终端和 NO_COLOR 环境下不输出 ANSI 转义序列。"""
+    import os
+
+    if os.environ.get("NO_COLOR"):
+        return False
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 logger.remove()
-logger.add(tqdm_sink, colorize=True, enqueue=True)
+logger.add(tqdm_sink, colorize=use_terminal_colors(tqdm_stream), enqueue=True)
 logger.add("chaoxing.log", rotation="10 MB", level="TRACE")
